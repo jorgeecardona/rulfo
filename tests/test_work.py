@@ -201,7 +201,8 @@ def test_cancelling_the_call_cancels_the_handler_of_the_worker_that_has_the_task
         server = Server()
         async with network(server) as net:
             workers = await hire(net, server, "busy", "hangs", "runs")
-            call = asyncio.create_task(server.request_one(names(workers), KEY, timeout=5))
+            # A long deadline: only the STOP can cancel the handler during the test.
+            call = asyncio.create_task(server.request_one(names(workers), KEY, timeout=600))
             await until(lambda: workers[1].ran == 1)
             call.cancel()
             await asyncio.gather(call, return_exceptions=True)
