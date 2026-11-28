@@ -76,6 +76,7 @@ def _bytes(data: _CData) -> bytes:
 def _config(config: Config) -> _CData:
     made = ffi.new("rf_config *")
     lib.rf_config_default(made)
+    made.ping_ms = 0
     if min(config.replay_bytes, config.replay_bytes_per_request) < 0:
         msg = "a replay limit cannot be negative"
         raise ValueError(msg)

@@ -152,7 +152,10 @@ static void test_header_rules(void) {
         {RF_CLOCK, 0, 0, 9, RF_OK},
         {RF_CLOCK, 0x01, 0, 0, RF_ERR_FLAGS},
         {RF_CLOCK, 0, 1, 0, RF_ERR_KEY},
-        {0x05, 0, 0, 0, RF_ERR_KIND},
+        {RF_PING, 0, 0, 1, RF_OK},
+        {RF_PING, 0, 0, 0, RF_ERR_ARGUMENT},
+        {RF_PING, 0x01, 0, 1, RF_ERR_FLAGS},
+        {RF_PING, 0, 1, 1, RF_ERR_KEY},
         {0x10, 0, 0, 0, RF_ERR_KIND}, /* reserved */
         {0xFF, 0, 0, 0, RF_ERR_KIND},
     };
@@ -386,6 +389,30 @@ static void test_utf8_keys(void) {
     CHECK(rf_frame_decode(in, sizeof in, MAX, &frame, &size) == RF_ERR_KEY);
 }
 
+static void test_ping(void) {
+    rf_frame frame = {.kind = RF_PING, .argument = 1000};
+    uint8_t out[64];
+    size_t size = 0;
+    CHECK(rf_frame_encode(&frame, MAX, out, sizeof out, &size) == RF_OK);
+    for (size_t i = 0; i < 16; i++) {
+        CHECK(out[8 + i] == 0);
+        rf_frame read;
+        out[8 + i] = 1;
+        CHECK(rf_frame_decode(out, size, MAX, &read, &size) == RF_ERR_ID);
+        out[8 + i] = 0;
+        frame.id.bytes[i] = 1;
+        uint8_t other[64];
+        CHECK(rf_frame_encode(&frame, MAX, other, sizeof other, &size) == RF_ERR_ID);
+        frame.id.bytes[i] = 0;
+        size = RF_HEADER_SIZE;
+    }
+    frame.body = (rf_bytes){.ptr = (const uint8_t *)"x", .len = 1};
+    CHECK(rf_frame_encode(&frame, MAX, out, sizeof out, &size) == RF_ERR_BODY);
+    frame.body = (rf_bytes){0};
+    frame.argument = 0;
+    CHECK(rf_frame_encode(&frame, MAX, out, sizeof out, &size) == RF_ERR_ARGUMENT);
+}
+
 int main(void) {
     test_preface();
     test_known_bytes();
@@ -393,6 +420,7 @@ int main(void) {
     test_two_frames_in_one_buffer();
     test_header_rules();
     test_clock_has_a_zero_id_and_no_body();
+    test_ping();
     test_header_alone();
     test_key_check();
     test_bad_header_is_refused_before_the_body();

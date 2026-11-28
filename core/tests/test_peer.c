@@ -525,6 +525,356 @@ static void test_abandon(void) {
     close_end(&s.a);
 }
 
+/* Greeting with link check: preface (caps include RF_CAP_LINK_CHECK) + CLOCK + PING. */
+static size_t greeting_lc(uint8_t *out, uint64_t clock, uint32_t ping_ms) {
+    rf_preface_encode(RF_CAP_DROPS_REPEATS | RF_CAP_LINK_CHECK, out);
+    rf_header clock_h = {.kind = RF_CLOCK, .argument = clock};
+    CHECK(rf_header_encode(&clock_h, 0, out + RF_PREFACE_SIZE) == RF_OK);
+    rf_header ping_h = {.kind = RF_PING, .argument = ping_ms};
+    CHECK(rf_header_encode(&ping_h, 0, out + RF_PREFACE_SIZE + RF_HEADER_SIZE) == RF_OK);
+    return RF_PREFACE_SIZE + 2 * RF_HEADER_SIZE;
+}
+
+/* Config with link check enabled. */
+static rf_config config_lc(void) {
+    rf_config c;
+    rf_config_default(&c);
+    c.ping_ms = 1000;
+    c.silent_ms = 3000;
+    return c;
+}
+
+/* Join with link check: runs the full handshake including consuming both initial PINGs. */
+static void join_lc(end *a, end *b, uint64_t now) {
+    uint8_t scratch[QUEUE];
+    rf_event event;
+    a->len = 0;
+    b->len = 0;
+    rf_connected(a->peer, now);
+    rf_connected(b->peer, now);
+    flush(a, b);
+    flush(b, a);
+    CHECK(step(a, now, scratch, &event) == RF_NEED_MORE);
+    CHECK(step(b, now, scratch, &event) == RF_NEED_MORE);
+    flush(a, b);
+    flush(b, a);
+    CHECK(step(a, now, scratch, &event) == RF_OK && event.kind == RF_EV_READY);
+    CHECK(step(b, now, scratch, &event) == RF_OK && event.kind == RF_EV_READY);
+    /* Each side still has the other's initial PING to read. Consume them. */
+    CHECK(step(a, now, scratch, &event) == RF_NEED_MORE);
+    CHECK(step(b, now, scratch, &event) == RF_NEED_MORE);
+}
+
+/* After reading a link-check preface, the peer sends a PING right after the CLOCK. */
+static void test_link_check_first_ping(void) {
+    rf_config config = config_lc();
+    end a;
+    open_end(&a, &config);
+
+    uint8_t bytes[96];
+    size_t total = greeting_lc(bytes, 1000, 1000);
+
+    rf_connected(a.peer, 0);
+    uint8_t drain[256];
+    rf_output(a.peer, drain, sizeof drain); /* drain preface */
+
+    uint8_t scratch[QUEUE];
+    rf_event event;
+    put(&a, bytes, total);
+    /* step() reads preface (RF_EV_NONE), reads CLOCK (RF_EV_READY), stops. PING queued in out. */
+    CHECK(step(&a, 0, scratch, &event) == RF_OK && event.kind == RF_EV_READY);
+
+    uint8_t out[256];
+    size_t n = rf_output(a.peer, out, sizeof out);
+    CHECK(n == 2 * RF_HEADER_SIZE); /* CLOCK + PING */
+    rf_header h1, h2;
+    CHECK(rf_header_decode(out, RF_HEADER_SIZE, 0, &h1) == RF_OK);
+    CHECK(rf_header_decode(out + RF_HEADER_SIZE, RF_HEADER_SIZE, 0, &h2) == RF_OK);
+    CHECK(h1.kind == RF_CLOCK);
+    CHECK(h2.kind == RF_PING && h2.argument == 1000);
+    close_end(&a);
+}
+
+/* When the other side has no RF_CAP_LINK_CHECK, link check is off: no PING, no silent close. */
+static void test_link_check_no_ping_no_cap(void) {
+    rf_config config = config_lc();
+    end a;
+    open_end(&a, &config);
+
+    uint8_t bytes[64];
+    size_t total = greeting(bytes, 1000); /* no RF_CAP_LINK_CHECK */
+
+    rf_connected(a.peer, 0);
+    uint8_t drain[256];
+    rf_output(a.peer, drain, sizeof drain);
+
+    uint8_t scratch[QUEUE];
+    rf_event event;
+    put(&a, bytes, total);
+    CHECK(step(&a, 0, scratch, &event) == RF_OK && event.kind == RF_EV_READY);
+
+    /* Only the CLOCK was queued, no PING. */
+    uint8_t out[64];
+    size_t n = rf_output(a.peer, out, sizeof out);
+    CHECK(n == RF_HEADER_SIZE);
+    rf_header h;
+    CHECK(rf_header_decode(out, RF_HEADER_SIZE, 0, &h) == RF_OK);
+    CHECK(h.kind == RF_CLOCK);
+    CHECK(rf_output(a.peer, out, sizeof out) == 0);
+
+    /* One hour of silence: link check is off, so no silent close. */
+    rf_poll(a.peer, 3600000, &event);
+    CHECK(event.kind == RF_EV_NONE);
+    CHECK(rf_next_time(a.peer) == UINT64_MAX);
+    close_end(&a);
+}
+
+/* After link check is set up, silence beyond the limit closes the connection. */
+static void test_link_check_silent_close(void) {
+    /* step=250, limit=max(3000,3*1000)=3000. At count=3000 no close, at 3250 close. */
+    rf_config config = config_lc();
+    end a, b;
+    open_end(&a, &config);
+    open_end(&b, &config);
+    join_lc(&a, &b, 0);
+
+    rf_event event;
+    /* 12 steps: count=3000, not > 3000. */
+    for (int i = 0; i < 12; i++) {
+        rf_poll(a.peer, (uint64_t)(i + 1) * 250, &event);
+        CHECK(event.kind == RF_EV_NONE);
+    }
+    /* 13th step: count=3250 > 3000. */
+    rf_poll(a.peer, 13 * 250, &event);
+    CHECK(event.kind == RF_EV_CLOSE && event.status == RF_ERR_SILENT);
+    close_end(&a);
+    close_end(&b);
+}
+
+/* The limit grows to 3 * their announced ping time when that is larger than silent_ms. */
+static void test_link_check_limit_their_ping(void) {
+    /* a: ping=1000, silent=3000. b announces ping=2000. limit=max(3000,6000)=6000. */
+    rf_config config = config_lc();
+    end a;
+    open_end(&a, &config);
+
+    uint8_t bytes[96];
+    size_t total = greeting_lc(bytes, 1000, 2000); /* b's ping_ms=2000 */
+    rf_connected(a.peer, 0);
+    uint8_t drain[256];
+    rf_output(a.peer, drain, sizeof drain);
+
+    uint8_t scratch[QUEUE];
+    rf_event event;
+    put(&a, bytes, total);
+    CHECK(step(&a, 0, scratch, &event) == RF_OK && event.kind == RF_EV_READY);
+    CHECK(step(&a, 0, scratch, &event) == RF_NEED_MORE); /* consume b's PING */
+
+    /* 24 steps (6000ms): count=6000, not > 6000. */
+    for (int i = 0; i < 24; i++) {
+        rf_poll(a.peer, (uint64_t)(i + 1) * 250, &event);
+        CHECK(event.kind == RF_EV_NONE);
+    }
+    /* 25th step: count=6250 > 6000. */
+    rf_poll(a.peer, 25 * 250, &event);
+    CHECK(event.kind == RF_EV_CLOSE && event.status == RF_ERR_SILENT);
+    close_end(&a);
+}
+
+/* Any byte received, even a partial frame, resets the silence count. */
+static void test_link_check_pieces(void) {
+    rf_config config = config_lc();
+    end a, b;
+    open_end(&a, &config);
+    open_end(&b, &config);
+    join_lc(&a, &b, 0);
+
+    rf_event event;
+    /* 10 steps without bytes: count=2500. */
+    for (int i = 0; i < 10; i++) {
+        rf_poll(a.peer, (uint64_t)(i + 1) * 250, &event);
+        CHECK(event.kind == RF_EV_NONE);
+    }
+
+    /* One byte of a partial CLOCK resets count to 0. */
+    uint8_t partial[1] = {0x00};
+    size_t used = 0;
+    rf_input(a.peer, partial, 1, 2500, &used, &event);
+
+    /* 12 steps from now=2500: count goes 0 → 3000, not > 3000. */
+    for (int i = 0; i < 12; i++) {
+        rf_poll(a.peer, 2500 + (uint64_t)(i + 1) * 250, &event);
+        CHECK(event.kind == RF_EV_NONE);
+    }
+    /* 13th step: count=3250, closes. */
+    rf_poll(a.peer, 2500 + 13 * 250, &event);
+    CHECK(event.kind == RF_EV_CLOSE && event.status == RF_ERR_SILENT);
+    close_end(&a);
+    close_end(&b);
+}
+
+/* A large time gap adds only one step (250ms), not the full elapsed time. */
+static void test_link_check_gap(void) {
+    rf_config config = config_lc();
+    end a, b;
+    open_end(&a, &config);
+    open_end(&b, &config);
+    join_lc(&a, &b, 0);
+
+    rf_event event;
+    /* 10 minutes: advance_count adds min(600000, 250)=250. count=250, no close. */
+    rf_poll(a.peer, 600000, &event);
+    CHECK(event.kind == RF_EV_NONE);
+
+    /* From count=250, need 11 more steps to reach 3000. */
+    for (int i = 0; i < 11; i++) {
+        rf_poll(a.peer, 600000 + (uint64_t)(i + 1) * 250, &event);
+        CHECK(event.kind == RF_EV_NONE);
+    }
+    /* 12th step from 600000: count=250+12*250=3250 > 3000. */
+    rf_poll(a.peer, 600000 + 12 * 250, &event);
+    CHECK(event.kind == RF_EV_CLOSE && event.status == RF_ERR_SILENT);
+    close_end(&a);
+    close_end(&b);
+}
+
+/* rf_next_time wakes at step intervals; calling it drives the connection to silent close. */
+static void test_link_check_next_time(void) {
+    rf_config config = config_lc();
+    end a, b;
+    open_end(&a, &config);
+    open_end(&b, &config);
+    join_lc(&a, &b, 0);
+
+    /* First wake is in one step. */
+    CHECK(rf_next_time(a.peer) == 250);
+
+    rf_event event;
+    uint64_t prev = 0;
+    /* Drive by next_time for the first 4 steps. */
+    for (int i = 0; i < 4; i++) {
+        uint64_t t = rf_next_time(a.peer);
+        CHECK(t == prev + 250);
+        rf_poll(a.peer, t, &event);
+        prev = t;
+    }
+    /* At t=1000 rf_poll queued a new PING; next is still step-spaced. */
+    CHECK(rf_next_time(a.peer) == 1250);
+    close_end(&a);
+    close_end(&b);
+}
+
+/* Bad PING frames (argument=0, non-zero id) close the connection. */
+static void test_link_check_ping_errors(void) {
+    uint8_t scratch[QUEUE];
+    rf_event event;
+
+    /* PING with argument=0. */
+    {
+        rf_config config = config_lc();
+        end a;
+        open_end(&a, &config);
+        uint8_t bytes[96];
+        size_t total = greeting_lc(bytes, 1000, 1000);
+        rf_connected(a.peer, 0);
+        uint8_t drain[256];
+        rf_output(a.peer, drain, sizeof drain);
+        put(&a, bytes, total);
+        CHECK(step(&a, 0, scratch, &event) == RF_OK && event.kind == RF_EV_READY);
+        CHECK(step(&a, 0, scratch, &event) == RF_NEED_MORE);
+        uint8_t bad[RF_HEADER_SIZE] = {0};
+        bad[4] = RF_PING; /* argument stays 0 */
+        put(&a, bad, RF_HEADER_SIZE);
+        CHECK(step(&a, 0, scratch, &event) == RF_ERR_ARGUMENT);
+        close_end(&a);
+    }
+
+    /* PING with non-zero id. */
+    {
+        rf_config config = config_lc();
+        end a;
+        open_end(&a, &config);
+        uint8_t bytes[96];
+        size_t total = greeting_lc(bytes, 1000, 1000);
+        rf_connected(a.peer, 0);
+        uint8_t drain[256];
+        rf_output(a.peer, drain, sizeof drain);
+        put(&a, bytes, total);
+        CHECK(step(&a, 0, scratch, &event) == RF_OK && event.kind == RF_EV_READY);
+        CHECK(step(&a, 0, scratch, &event) == RF_NEED_MORE);
+        uint8_t bad[RF_HEADER_SIZE] = {0};
+        bad[4] = RF_PING;
+        bad[8] = 1;    /* non-zero id */
+        bad[24] = 0xe8; bad[25] = 0x03; /* argument=1000 LE */
+        put(&a, bad, RF_HEADER_SIZE);
+        CHECK(step(&a, 0, scratch, &event) == RF_ERR_ID);
+        close_end(&a);
+    }
+}
+
+/* A PING to a peer whose preface has no RF_CAP_LINK_CHECK is a protocol error. */
+static void test_link_check_ping_no_cap(void) {
+    rf_config config;
+    rf_config_default(&config); /* ping_ms=0: no cap bit in preface */
+    end a;
+    open_end(&a, &config);
+
+    uint8_t bytes[96];
+    /* b announces link check and sends a PING; a does not know the PING kind. */
+    size_t total = greeting_lc(bytes, 1000, 1000);
+    rf_connected(a.peer, 0);
+    uint8_t drain[256];
+    rf_output(a.peer, drain, sizeof drain);
+
+    uint8_t scratch[QUEUE];
+    rf_event event;
+    put(&a, bytes, total);
+    /* step stops at RF_EV_READY after the CLOCK; PING is still in queue. */
+    CHECK(step(&a, 0, scratch, &event) == RF_OK && event.kind == RF_EV_READY);
+    CHECK(step(&a, 0, scratch, &event) == RF_ERR_KIND);
+    close_end(&a);
+}
+
+/* When the buffer is full, queue_ping queues at most one PING and rf_next_time still advances. */
+static void test_link_check_full_buffer(void) {
+    rf_config config = config_lc();
+    end a, b;
+    open_end(&a, &config);
+    open_end(&b, &config);
+    join_lc(&a, &b, 0);
+
+    rf_event event;
+    /* Advance to first PING time (4 steps). */
+    for (int i = 0; i < 4; i++) {
+        rf_poll(a.peer, (uint64_t)(i + 1) * 250, &event);
+    }
+    /* PING queued; don't drain it. Advance 4 more steps (second ping time). */
+    for (int i = 0; i < 4; i++) {
+        rf_poll(a.peer, 1000 + (uint64_t)(i + 1) * 250, &event);
+        CHECK(event.kind == RF_EV_NONE);
+    }
+    /* ping_queued=true kept a second PING out; rf_next_time is in the future, not now. */
+    CHECK(rf_next_time(a.peer) > 2000);
+    close_end(&a);
+    close_end(&b);
+}
+
+/* With ping_ms=0 (default), no link check: no PINGs and rf_next_time stays UINT64_MAX. */
+static void test_link_check_ping_ms_zero(void) {
+    rf_config config;
+    rf_config_default(&config);
+    end a, b;
+    open_end(&a, &config);
+    open_end(&b, &config);
+    join(&a, &b, 0, 0);
+
+    CHECK(rf_next_time(a.peer) == UINT64_MAX);
+    uint8_t out[64];
+    CHECK(rf_output(a.peer, out, sizeof out) == 0);
+    close_end(&a);
+    close_end(&b);
+}
+
 int main(void) {
     test_config_and_memory();
     test_no_connection();
@@ -544,6 +894,17 @@ int main(void) {
     test_no_resend_to_a_peer_that_runs_repeats();
     test_another_process_sent_the_first_copy();
     test_abandon();
+    test_link_check_first_ping();
+    test_link_check_no_ping_no_cap();
+    test_link_check_silent_close();
+    test_link_check_limit_their_ping();
+    test_link_check_pieces();
+    test_link_check_gap();
+    test_link_check_next_time();
+    test_link_check_ping_errors();
+    test_link_check_ping_no_cap();
+    test_link_check_full_buffer();
+    test_link_check_ping_ms_zero();
     puts("peer: all tests passed");
     return 0;
 }

@@ -23,6 +23,8 @@ extern "C" {
 
 /* Capability bit of the preface: this peer drops repeated request ids. */
 #define RF_CAP_DROPS_REPEATS 0x0001u
+/* Capability bit of the preface: this peer sends PING frames and accepts them. */
+#define RF_CAP_LINK_CHECK 0x0002u
 
 #define RF_REQUEST_REPEAT 0x01u
 #define RF_REPLY_ERROR 0x01u
@@ -54,14 +56,16 @@ typedef enum {
     RF_ERR_EXPIRED,    /* the deadline has passed */
     RF_ERR_UNKNOWN_ID, /* no request with this id was taken, or it is forgotten */
     RF_OFFLINE,        /* not an error: recorded; keep the body, send nothing */
-    RF_DROPPED         /* not an error: the refusal is not sent */
+    RF_DROPPED,        /* not an error: the refusal is not sent */
+    RF_ERR_SILENT      /* the other side sent nothing for longer than the limit */
 } rf_status;
 
 typedef enum {
     RF_REQUEST = 0x01,
     RF_REPLY = 0x02,
     RF_END = 0x03,
-    RF_CLOCK = 0x04
+    RF_CLOCK = 0x04,
+    RF_PING = 0x05
 } rf_kind;
 
 /* Bytes the caller owns. `ptr` may be NULL when `len` is 0. */
@@ -173,7 +177,7 @@ typedef struct rf_peer rf_peer;
 
 typedef struct {
     uint32_t max_length;      /* largest key plus body accepted */
-    uint32_t max_out;         /* bytes of core-made frames that can wait, at least 40 */
+    uint32_t max_out;         /* bytes of core-made frames that can wait, at least 72 */
     uint32_t handshake_ms;    /* longest wait for the other CLOCK */
     uint32_t keep_ms;         /* how long an id is kept after its deadline, >= handshake_ms */
     uint32_t max_requests;    /* open requests this side can have */
@@ -183,6 +187,9 @@ typedef struct {
      * proportion to max_ids. */
     uint32_t max_ids;
     uint32_t max_deadline_ms; /* a request with a deadline further away is refused */
+    /* Link check (docs/operations.md): 0 disables it. When > 0, silent_ms must also be > 0. */
+    uint32_t ping_ms;         /* how often to send a PING; 0 means no link check */
+    uint32_t silent_ms;       /* silence limit; must be >= 1 when ping_ms > 0 */
 } rf_config;
 
 typedef enum {

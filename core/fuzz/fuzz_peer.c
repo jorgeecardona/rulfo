@@ -123,7 +123,8 @@ static void read_input(world *w) {
         if (status != RF_OK) {
             if (status != RF_NEED_MORE && status != RF_WOULD_BLOCK) {
                 /* A well-formed stream is never a protocol error, apart from a late CLOCK. */
-                REQUIRE(!w->clean || status == RF_ERR_STATE || status == RF_ERR_HANDSHAKE);
+                REQUIRE(!w->clean || status == RF_ERR_STATE || status == RF_ERR_HANDSHAKE ||
+                        status == RF_ERR_SILENT);
                 w->in_len = 0;
             }
             return;
@@ -160,7 +161,7 @@ static void check_output(world *w, size_t cap) {
         } else {
             rf_header header;
             REQUIRE(rf_header_decode(w->sent, size, 0, &header) == RF_OK);
-            if (header.kind != RF_CLOCK) {
+            if (header.kind != RF_CLOCK && header.kind != RF_PING) {
                 REQUIRE(header.kind == RF_END && header.flags == RF_END_BUSY);
                 uint8_t n = header.id.bytes[0];
                 if (w->clean && n < IDS) {
@@ -342,7 +343,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     rf_config_default(&config);
     /* Small tables and buffers, so the full cases are reached often. */
     config.max_length = 64;
-    config.max_out = 40;
+    config.max_out = 72;
     config.max_requests = 2;
     config.max_ids = 2;
     config.max_deadline_ms = 200;
