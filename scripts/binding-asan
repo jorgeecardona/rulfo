@@ -14,4 +14,4 @@ export LD_PRELOAD="$libasan" ASAN_OPTIONS=detect_leaks=0 PYTHONPATH="$PWD/build/
 .venv/bin/python -c 'import rulfo._core as core; assert "build/asan" in core.__file__, core.__file__'
 .venv/bin/python -m pytest -q tests/test_core_module.py tests/test_peer_state.py \
     tests/test_peer_state_walk.py tests/test_peer_asyncio.py tests/test_peer_state_latest.py \
-    tests/test_latest.py
+    tests/test_latest.py tests/test_stop.py

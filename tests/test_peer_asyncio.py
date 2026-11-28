@@ -268,19 +268,18 @@ def test_a_second_serve_replaces_the_first() -> None:
     run(test)
 
 
-def test_cancelling_a_request_frees_its_slot_and_tells_nobody() -> None:
+def test_cancelling_a_request_frees_its_slot_and_stops_the_handler() -> None:
     async def test() -> None:
         gate = Gate()
         async with wired({"gate": gate, "echo": echo}, client=Config(max_requests=1)) as wire:
-            asking = asyncio.create_task(wire.client.request("gate", timeout=5))
+            asking = asyncio.create_task(wire.client.request("gate", timeout=60))
             await until(lambda: len(gate.started) == 1)
             asking.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await asking
             assert (await wire.client.request("echo", b"x", timeout=5)).one() == b"x"
-            assert not gate.cancelled
-            gate.open.set()
-            await until(lambda: not wire.server.running)
+            async with asyncio.timeout(2):  # by the STOP, not by the deadline
+                await until(lambda: gate.cancelled and not wire.server.running)
 
     run(test)
 

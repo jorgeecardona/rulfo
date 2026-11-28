@@ -151,14 +151,14 @@ def test_leaving_the_block_drops_the_request() -> None:
     async def test() -> None:
         gate = Gate()
         async with wired({"gate": gate}) as wire:
-            async with wire.client.stream("gate", timeout=5) as replies:
+            async with wire.client.stream("gate", timeout=60) as replies:
                 assert (await anext(replies)).body == b"first"  # before the request ends
                 assert replies.outcome is None
             assert wire.client.idle
             with pytest.raises(RuntimeError, match="ended"):
                 await anext(replies)
-            gate.open.set()
-            await until(lambda: wire.server.running == 0)
+            async with asyncio.timeout(2):  # by the STOP, not by the deadline
+                await until(lambda: gate.cancelled and wire.server.running == 0)
 
     run(test)
 

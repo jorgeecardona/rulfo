@@ -10,6 +10,11 @@ keeps its own, and after ``connect`` the new one sends the request with ``sent_b
 While the new requester has no connection, ``PeerState`` has no request: at the deadline the test
 sets ``expired`` itself, as ``Peer`` does for a call that waits.
 
+A requester that stops waiting is replayed with ``abandon(stop=True)``. The STOP waits in the
+same queue as the copies, so the replier reads it in the order it was sent. When the replier
+gives ``StopReceived``, the test calls ``reply`` once more, as a handler that ignores its
+cancellation, and then ``give_up``: nothing may go on the wire.
+
 Not replayed, because one clock and one ``PeerState`` per replier cannot produce them:
 
 - a copy read from a closed connection;
@@ -28,8 +33,17 @@ from dataclasses import dataclass, field
 import pytest
 
 from links import frames
-from request_reply import Replier, Rules, World, request_model
-from rulfo import Config, Ended, Event, PeerState, Ready, ReplyReceived, RequestReceived
+from request_reply import Replier, Rules, Stop, World, request_model
+from rulfo import (
+    Config,
+    Ended,
+    Event,
+    PeerState,
+    Ready,
+    ReplyReceived,
+    RequestReceived,
+    StopReceived,
+)
 
 DEADLINE = 1000
 KEEP = 60000
@@ -37,6 +51,7 @@ WALKS = 4000
 REQUEST_ID = bytes(range(16))
 KEY = "op"
 BODY = b"ask"
+STOP = 0x06  # the kind of a STOP frame, at offset 4
 
 
 @dataclass
@@ -61,6 +76,7 @@ class Run:
         self.now = 0
         self.outcome: str | None = None
         self.late = 0
+        self.abandoned = False
         self.seen = seen
         # The link check is off: the request model has no PING.
         replay_bytes = 1024 if replay else 0
@@ -86,6 +102,10 @@ class Run:
 
     def _take(self, pair: Pair, events: list[Event]) -> None:
         """Count what the requester of ``pair`` was told."""
+        if self.abandoned:
+            # Rule 15: no outcome and no reply after the requester stopped waiting.
+            assert events == []
+            return
         for event in events:
             if isinstance(event, ReplyReceived):
                 assert (event.number, event.body) == (pair.received, bytes([pair.received]))
@@ -133,19 +153,43 @@ class Run:
             for pair in self.pairs:
                 self._takeover(pair)
             self.seen.add("a takeover")
+        elif name == "abandon":
+            self._abandon(before, after)
         elif name == "deadline":
-            self.now = max(self.now, DEADLINE)
-            for pair in self.pairs:
-                self._take(pair, pair.requester.poll(self.now))
-                if pair.waiting:
-                    assert pair.requester.open_requests == 0
-                    pair.outcome = "expired"
-                    self.seen.add("expired while a takeover waits for a connection")
-                assert pair.outcome is not None
+            self._deadline()
         else:
             replier, action = name.split("_", 1)
             self._apply_replier(int(replier[1:]), action, before, after)
         self._combine()
+
+    def _deadline(self) -> None:
+        self.now = max(self.now, DEADLINE)
+        for pair in self.pairs:
+            self._take(pair, pair.requester.poll(self.now))
+            if self.abandoned:
+                continue
+            if pair.waiting:
+                assert pair.requester.open_requests == 0
+                pair.outcome = "expired"
+                self.seen.add("expired while a takeover waits for a connection")
+            assert pair.outcome is not None
+
+    def _abandon(self, before: World, after: World) -> None:
+        """The requester stops waiting, and tells each replier that the model tells."""
+        self.abandoned = True
+        pairs = zip(self.pairs, before.repliers, after.repliers, strict=True)
+        for pair, old, new in pairs:
+            pair.requester.abandon(REQUEST_ID, stop=True)
+            assert pair.requester.idle
+            sent = frames(pair.requester.data_to_send())
+            if len(new.inbox) == len(old.inbox):
+                # No connection after a takeover, or this replier has sent its end.
+                assert sent == []
+                self.seen.add("no stop for a replier that is not waited for")
+                continue
+            assert isinstance(new.inbox[-1], Stop)
+            assert len(sent) == 1 and sent[0][4] == STOP
+            pair.copies.append(sent[0])
 
     def _apply_replier(self, i: int, action: str, before: World, after: World) -> None:
         pair = self.pairs[i]
@@ -169,7 +213,7 @@ class Run:
             self._forget(pair)
         elif action.startswith("expire"):
             if int(action.removeprefix("expire")) == new.conn:
-                self._drop_copies(pair)
+                self._drop_copies(pair, stops=False)
         else:
             assert action in ("start", "hang", "crash")
 
@@ -194,6 +238,9 @@ class Run:
     def _receive(self, pair: Pair, old: Replier, new: Replier) -> None:
         events = pair.replier.receive(pair.copies.popleft(), self.now)
         marked = old.inbox[0]
+        if isinstance(marked, Stop):
+            self._stop(pair, events, old, new)
+            return
         taken = old.phase not in ("taken", "running") and new.phase in ("taken", "running")
         if taken:
             assert events == [RequestReceived(REQUEST_ID, KEY, BODY, DEADLINE, repeat=marked)]
@@ -201,6 +248,25 @@ class Run:
         else:
             assert events == []
         assert pair.replier.data_to_send() == b""
+
+    def _stop(self, pair: Pair, events: list[Event], old: Replier, new: Replier) -> None:
+        """The replier read a STOP: the handler is cancelled, and nothing more is sent."""
+        if not new.stopped:
+            assert events == []
+            assert pair.replier.data_to_send() == b""
+            known = "that has ended" if old.phase == "ended" else "that is not known"
+            self.seen.add(f"a stop for an id {known}")
+            return
+        assert events == [StopReceived(REQUEST_ID)]
+        # A handler that ignores its cancellation: its reply is not sent (rule 18).
+        pair.replier.reply(REQUEST_ID, b"late")
+        assert pair.replier.stored_bytes == 0
+        pair.replier.give_up(REQUEST_ID)
+        assert pair.replier.data_to_send() == b""
+        if old.phase == "taken":
+            self.seen.add("a stop before the handler started")
+        else:
+            self.seen.add("a stop after a reply" if old.sent else "a stop before the first reply")
 
     def _replay(self, pair: Pair, sent: int, *, ended: bool) -> None:
         assert pair.replier.receive(pair.copies.popleft(), self.now) == []
@@ -218,17 +284,24 @@ class Run:
         assert len(copies) == resend
         pair.copies.extend(copies)
 
-    def _drop_copies(self, pair: Pair) -> None:
-        """Past the deadline each copy is read and nothing happens."""
-        while pair.copies:
-            assert pair.replier.receive(pair.copies.popleft(), self.now) == []
-            assert pair.replier.data_to_send() == b""
+    def _drop_copies(self, pair: Pair, *, stops: bool) -> None:
+        """Past the deadline each copy is read and nothing happens.
+
+        A STOP is not a copy: it stays in the queue unless ``stops`` is true.
+        """
+        kept = [frame for frame in pair.copies if frame[4] == STOP and not stops]
+        for frame in pair.copies:
+            if frame not in kept:
+                assert pair.replier.receive(frame, self.now) == []
+                assert pair.replier.data_to_send() == b""
+        pair.copies = deque(kept)
 
     def _forget(self, pair: Pair) -> None:
         self.now = max(self.now, DEADLINE + KEEP)
         assert pair.replier.poll(self.now) == []
         assert pair.replier.idle
-        self._drop_copies(pair)
+        # The id is gone: a STOP that is read now is for an id that is not known.
+        self._drop_copies(pair, stops=True)
         self.seen.add("a forgotten id")
 
     def agrees_with(self, s: World) -> None:
@@ -254,13 +327,16 @@ def _replayable(s: World, name: str, *, replay: bool) -> bool:
     if "_expire" in name:
         return s.past_deadline
     if name.endswith("_forget"):
-        return s.past_deadline and s.repliers[int(name[1 : name.index("_")])].phase == "ended"
+        phase = s.repliers[int(name[1 : name.index("_")])].phase
+        return s.past_deadline and phase in ("ended", "stopped")
     if name.endswith("_replay") and not replay:
         return False
     if name.endswith("_receive") and replay:
         # PeerState with stored replies sends them again: it never ignores such a copy.
+        # After a STOP it stores none, and ignores the copy.
         r = s.repliers[int(name[1 : name.index("_")])]
-        if r.inbox[0] and r.remembers and (r.sent > 0 or r.phase == "ended"):
+        again = r.inbox[0] is True and r.remembers and not r.stopped
+        if again and (r.sent > 0 or r.phase == "ended"):
             return False
     return not (s.past_deadline and name.endswith(("_receive", "_replay")))
 
@@ -294,6 +370,8 @@ def _walk(rules: Rules, seed: int, seen: set[str]) -> None:
             msg = f"seed {seed}, actions {trace}"
             raise AssertionError(msg) from error
         state = after
+        if state.abandoned and state.past_deadline:
+            seen.add("no outcome for a requester that stopped waiting")
         if state.outcome is not None:
             seen.add(state.outcome)
             if state.retries:
@@ -323,6 +401,16 @@ TAKEOVER = {
 }
 
 
+STOPPED = {
+    "a stop before the handler started",
+    "a stop before the first reply",
+    "a stop after a reply",
+    "a stop for an id that has ended",
+    "a stop for an id that is not known",
+    "no outcome for a requester that stopped waiting",
+}
+
+
 # With two repliers and two takeovers, the walks do not reach a retry that completes.
 @pytest.mark.parametrize(
     ("rules", "always"),
@@ -335,8 +423,22 @@ TAKEOVER = {
             Rules(repliers=2, max_replies=1, refusals=2, takeovers=2),
             (ALWAYS | TAKEOVER) - {"completed after a retry"},
         ),
+        (Rules(abandons=True), ALWAYS | STOPPED),
+        (
+            Rules(abandons=True, repliers=2, max_replies=1, refusals=2, takeovers=1),
+            (ALWAYS | TAKEOVER | STOPPED | {"no stop for a replier that is not waited for"})
+            - {"completed after a retry", "completed after a lost end"},
+        ),
     ],
-    ids=["one-replier", "more-faults", "two-repliers", "takeover", "two-repliers-takeovers"],
+    ids=[
+        "one-replier",
+        "more-faults",
+        "two-repliers",
+        "takeover",
+        "two-repliers-takeovers",
+        "stop",
+        "stop-two-repliers-takeover",
+    ],
 )
 def test_peer_state_replays_the_model(rules: Rules, always: set[str]) -> None:
     seen: set[str] = set()

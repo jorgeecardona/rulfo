@@ -244,6 +244,17 @@ class RequestReceived:
 
 
 @dataclass(frozen=True, slots=True)
+class StopReceived:
+    """The requester of the received request ``id`` stopped waiting.
+
+    Cancel the handler, then call ``give_up``. From this event on ``reply`` and ``end`` send
+    nothing for the id, and its stored replies are dropped. The id stays kept.
+    """
+
+    id: bytes
+
+
+@dataclass(frozen=True, slots=True)
 class ValueReceived:
     """A value of the watch ``id`` of this side.
 
@@ -286,6 +297,7 @@ Event = (
     | ReplyReceived
     | Ended
     | RequestReceived
+    | StopReceived
     | ValueReceived
     | WatchEnded
     | WatchReceived

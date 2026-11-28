@@ -19,6 +19,7 @@ from rulfo._types import (
     Ready,
     ReplyReceived,
     RequestReceived,
+    StopReceived,
     Value,
     ValueReceived,
     WatchClosed,
@@ -213,6 +214,15 @@ class PeerState:
         return bool(lib.rf_capabilities(self._peer) & lib.RF_CAP_VALUES)
 
     @property
+    def accepts_stop(self) -> bool:
+        """Whether the other side takes a STOP: its preface has the stop bit.
+
+        False without a connection, before the other side's first bytes arrived, and with
+        rulfo 0.1.27 or earlier on the other side.
+        """
+        return bool(lib.rf_capabilities(self._peer) & lib.RF_CAP_STOP)
+
+    @property
     def open_requests(self) -> int:
         """Requests of this side without an outcome."""
         return len(self._open)
@@ -364,16 +374,32 @@ class PeerState:
             raise _fail(status)
         self._open[request_id] = kept
 
-    def abandon(self, request_id: bytes) -> None:
-        """Stops waiting for a request: no event is given for it. It may still run.
+    def abandon(self, request_id: bytes, *, stop: bool = False) -> None:
+        """Stops waiting for a request: no event is given for it.
 
         Does nothing when the request is not open. Do not use the id again.
+
+        Args:
+            request_id: The id of the open request.
+            stop: Whether to tell the other side, which then cancels the handler (rule 17).
+                Pass true only when no other process sends this id, now or later: a process
+                that hands a request over to another one passes false. The STOP is sent when
+                the connection can be used and the other side accepts it. Otherwise, and with
+                false, nothing is sent and the request may run to its end.
         """
-        lib.rf_abandon(self._peer, _id(request_id)[0])
+        ident = _id(request_id)
+        if stop:
+            status = self._write(lambda header: lib.rf_stop(self._peer, ident[0], header))
+            if status not in (lib.RF_OK, lib.RF_OFFLINE, lib.RF_ERR_UNKNOWN_ID):
+                raise _fail(status)
+        else:
+            lib.rf_abandon(self._peer, ident[0])
         self._open.pop(request_id, None)
 
     def reply(self, request_id: bytes, body: bytes, *, error: bool = False) -> None:
         """Sends one reply to a received request, or only stores it when there is no connection.
+
+        After ``StopReceived`` for the id it does nothing: nobody waits for the reply.
 
         Raises:
             ValueError: A body longer than the wire format or ``max_length`` allows.
@@ -385,6 +411,8 @@ class PeerState:
         status = self._write(
             lambda header: lib.rf_reply(self._peer, ident[0], len(kept), flags, header), kept
         )
+        if status == lib.RF_DROPPED:
+            return
         if status not in (lib.RF_OK, lib.RF_OFFLINE):
             raise _fail(status)
         self._store(request_id, flags, kept)
@@ -392,12 +420,14 @@ class PeerState:
     def end(self, request_id: bytes) -> None:
         """Ends a received request: the requester gets ``completed``.
 
+        After ``StopReceived`` for the id the end is not sent. The request is over all the same.
+
         Raises:
             CallError: The id is not known, or the request has ended.
         """
         ident = _id(request_id)
         status = self._write(lambda header: lib.rf_end(self._peer, ident[0], header))
-        if status not in (lib.RF_OK, lib.RF_OFFLINE):
+        if status not in (lib.RF_OK, lib.RF_OFFLINE, lib.RF_DROPPED):
             raise _fail(status)
 
     def give_up(self, request_id: bytes) -> None:
@@ -410,7 +440,7 @@ class PeerState:
         """
         self._flush()
         status = lib.rf_end(self._peer, _id(request_id)[0], self._header)
-        if status not in (lib.RF_OK, lib.RF_OFFLINE):
+        if status not in (lib.RF_OK, lib.RF_OFFLINE, lib.RF_DROPPED):
             raise _fail(status)
         taken = self._taken.get(request_id)
         if taken is not None:
@@ -666,6 +696,8 @@ class PeerState:
             self._send_again(request_id)
         elif kind == lib.RF_EV_FORGOT:
             self._drop_taken(request_id)
+        elif kind == lib.RF_EV_STOP:
+            self._stopped(request_id, events)
         elif kind == lib.RF_EV_WATCH_SEND:
             status = self._send_watch(request_id, self._watches[request_id].key.encode())
             if status != lib.RF_OK:
@@ -685,6 +717,13 @@ class PeerState:
         else:  # a kind of a newer core: never taken for one of the above
             msg = f"the core gave an event that this layer does not know: {kind}"
             raise RuntimeError(msg)
+
+    def _stopped(self, request_id: bytes, events: list[Event]) -> None:
+        """The requester stopped waiting: nothing is sent again for the id (rule 18)."""
+        taken = self._taken.get(request_id)
+        if taken is not None:
+            self._unstore(taken)
+        events.append(StopReceived(request_id))
 
     def _take(self, request_id: bytes, deadline: int) -> None:
         storing = self.config.replay_bytes > 0

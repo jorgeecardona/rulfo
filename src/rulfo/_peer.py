@@ -33,6 +33,7 @@ from rulfo._types import (
     Result,
     RulfoError,
     Silent,
+    StopReceived,
     StreamStalled,
     Value,
     ValueReceived,
@@ -98,6 +99,8 @@ class _Run:
 
     replies: int = 0
     done: bool = False
+    stopped: bool = False  # the requester stopped waiting: nothing more is sent
+    task: asyncio.Task[None] | None = None
 
 
 @dataclass(eq=False)
@@ -107,6 +110,9 @@ class _Pending:
     future: asyncio.Future[Result]
     replies: deque[Reply] = field(default_factory=deque[Reply])
     stream: bool = False
+    # Whether the other side is told when the wait ends early. False for an id that another
+    # process can send (rule 17).
+    stop: bool = True
     arrived: asyncio.Event = field(default_factory=asyncio.Event)  # a Stream looks again
     taken: int = 0  # replies that the Stream gave to the program
     behind: int | None = None  # replies that waited when a wait for room ran out
@@ -306,13 +312,17 @@ class Request:
         self._send = send
 
     def remaining(self) -> float:
-        """Seconds until the deadline, 0 after it. The handler is cancelled then."""
+        """Seconds until the deadline, 0 after it. The handler is cancelled then.
+
+        It is also cancelled earlier, when the requester stops waiting and says so.
+        """
         return self._remaining()
 
     async def reply(self, body: bytes, *, error: bool = False) -> None:
         """Sends one reply. Waits while too many bytes are not yet sent.
 
         Without a connection the reply is stored and sent when the requester asks again.
+        After the requester stopped waiting, the handler is cancelled and a reply is not sent.
 
         Raises:
             ValueError: A body longer than ``max_length``.
@@ -371,6 +381,7 @@ class Peer:
         self._changed = asyncio.Event()  # set, and replaced, when a waiting call must look again
         self._pending: dict[bytes, _Pending] = {}
         self._running: set[asyncio.Task[None]] = set()
+        self._handling: dict[bytes, _Run] = {}  # the handler that runs for each request id
         self._timer: asyncio.TimerHandle | None = None
         self._closed = False
         # Server sets it: called when the connection can be used, and when it is gone.
@@ -485,8 +496,11 @@ class Peer:
         """Sends a request and returns its outcome with the replies.
 
         Without a connection the outcome is ``unroutable`` at once. A request that was sent
-        stays open across reconnects until ``timeout``. Cancelling the call stops the wait: the
-        other side is not told, and may run the request to its end.
+        stays open across reconnects until ``timeout``.
+
+        Cancelling the call stops the wait and tells the other side, which cancels the handler.
+        The other side is not told without a connection, or when it runs rulfo 0.1.27 or
+        earlier: the request may then run to its end.
 
         Args:
             key: Which handler runs it.
@@ -500,7 +514,8 @@ class Peer:
         """
         check_request(key, body, self.config.max_length)
         deadline = self._clock() + timeout_ms(timeout)
-        return await self._call(os.urandom(_ID_SIZE), key, body, deadline, sent_before=False)
+        pending = _Pending(asyncio.get_running_loop().create_future())
+        return await self._call(os.urandom(_ID_SIZE), key, body, deadline, pending)
 
     async def request_copy(
         self,
@@ -523,7 +538,10 @@ class Peer:
         the id. A replier that cannot take it (no handler for the key, or a limit reached) does
         not answer, and the call ends ``expired`` at the deadline.
 
-        Do not send an id again after you cancelled its call.
+        Cancelling the call stops the wait and tells the other side nothing: another process
+        may wait for this id, and a handler that is cancelled gives it ``expired``. The request
+        may run to its end. Do not send an id again from this ``Peer`` after you cancelled its
+        call.
 
         Args:
             request_id: 16 random bytes, the same in every copy.
@@ -546,7 +564,10 @@ class Peer:
         if deadline_ms - self._clock() > _LONGEST_TIMEOUT * 1000:
             msg = f"the deadline is more than {_LONGEST_TIMEOUT} seconds away"
             raise ValueError(msg)
-        return await self._call(request_id, key, body, deadline_ms, sent_before=sent_before)
+        pending = _Pending(asyncio.get_running_loop().create_future(), stop=False)
+        return await self._call(
+            request_id, key, body, deadline_ms, pending, sent_before=sent_before
+        )
 
     @contextlib.asynccontextmanager
     async def stream(
@@ -560,7 +581,8 @@ class Peer:
 
         Use it for many replies, or to act on a reply before the request ends. Entering the
         block sends the request; the ``Stream`` has the outcome after the loop. Leaving the
-        block earlier drops the request: the other side is not told, and may run it to its end.
+        block earlier drops the request and tells the other side, which cancels the handler. So
+        does ``StreamStalled``. See ``request`` for when the other side is not told.
 
         While ``Config.stream_queue`` replies or more wait, this ``Peer`` reads nothing, so
         every other request of it waits too. The program has to take the replies of one read
@@ -707,13 +729,19 @@ class Peer:
                 if not served:  # nothing to serve a mark with: do not spin
                     break
 
-    async def _call(
-        self, request_id: bytes, key: str, body: bytes, deadline: int, *, sent_before: bool
+    async def _call(  # noqa: PLR0913
+        self,
+        request_id: bytes,
+        key: str,
+        body: bytes,
+        deadline: int,
+        pending: _Pending,
+        *,
+        sent_before: bool = False,
     ) -> Result:
         """Waits until the request can be sent, sends it and waits for its outcome."""
         self._calls += 1
         try:
-            pending = _Pending(asyncio.get_running_loop().create_future())
             outcome = await self._send(
                 request_id, key, body, deadline, pending, sent_before=sent_before
             )
@@ -764,7 +792,7 @@ class Peer:
         """Stops the wait for a request. Does nothing for one that has its outcome."""
         if self._pending.get(request_id) is pending:
             del self._pending[request_id]
-            self._state.abandon(request_id)
+            self._state.abandon(request_id, stop=pending.stop)
             self._after()
             self._notify()
         elif pending.future.done() and not pending.future.cancelled():
@@ -966,6 +994,9 @@ class Peer:
                     self._notify()
                 case RequestReceived():
                     self._start(event)
+                case StopReceived(request_id):
+                    if run := self._handling.get(request_id):
+                        self._stop(run)
                 case ValueReceived(watch_id, value):
                     if watching := self._watches.get(watch_id):
                         watching.value = value
@@ -985,9 +1016,29 @@ class Peer:
         elif len(self._running) >= self.config.max_running:
             self._state.refuse(event.id)
         else:
-            task = asyncio.create_task(self._handle(handler, event))
+            run = _Run()
+            task = run.task = asyncio.create_task(self._handle(handler, event, run))
             self._running.add(task)
-            task.add_done_callback(self._running.discard)
+            self._handling[event.id] = run
+            task.add_done_callback(lambda task: self._handled(event.id, run, task))
+
+    @staticmethod
+    def _stop(run: _Run) -> None:
+        """Cancels a handler whose requester stopped waiting (rule 18)."""
+        run.stopped = True
+        if run.task is not None:
+            run.task.cancel()
+
+    def _handled(self, request_id: bytes, run: _Run, task: asyncio.Task[None]) -> None:
+        self._running.discard(task)
+        if self._handling.get(request_id) is run:
+            del self._handling[request_id]
+        if not run.done:
+            # Cancelled before its first step, so ``_handle`` did not run: end the request here,
+            # or its id is never forgotten.
+            with contextlib.suppress(CallError):
+                self._state.give_up(request_id)
+            self._after()
 
     def _answer_failure(self, request: Request, error: Exception, *, replied: bool) -> None:
         """Refuses a request whose handler raised ``Busy``, and reports any other error."""
@@ -999,21 +1050,29 @@ class Peer:
         self._state.reply(request.id, message[: self.config.max_length], error=True)
         self._state.end(request.id)
 
-    async def _handle(self, handler: Handler, event: RequestReceived) -> None:
+    async def _reply(self, request_id: bytes, run: _Run, body: bytes, *, error: bool) -> None:
+        """Sends one reply of a handler: what ``Request.reply`` does."""
+        await self._drain()
+        if run.done:
+            msg = "the handler of this request has finished"
+            raise RuntimeError(msg)
+        if run.stopped:
+            # The reply is dropped. A handler that goes on after its cancellation gives the
+            # loop a turn here: a dropped reply waits for no room.
+            await asyncio.sleep(0)
+            return
+        self._state.reply(request_id, body, error=error)
+        run.replies += 1
+        self._after()
+
+    async def _handle(self, handler: Handler, event: RequestReceived, run: _Run) -> None:
         """Runs a handler, and ends its request in the way that matches how it finished."""
-        run = _Run()
 
         def remaining() -> float:
             return max(0, event.deadline - self._clock()) / 1000
 
-        async def send(body: bytes, error: bool) -> None:  # noqa: FBT001
-            await self._drain()
-            if run.done:
-                msg = "the handler of this request has finished"
-                raise RuntimeError(msg)
-            self._state.reply(event.id, body, error=error)
-            run.replies += 1
-            self._after()
+        def send(body: bytes, error: bool) -> Awaitable[None]:  # noqa: FBT001
+            return self._reply(event.id, run, body, error=error)
 
         request = Request(event, remaining, send, self.name)
         limit = asyncio.timeout(remaining())
