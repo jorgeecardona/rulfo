@@ -1,6 +1,6 @@
 /* libFuzzer target for rf_peer: the input is a list of calls and received frames. The target
- * keeps its own list of open requests and remembered ids and aborts when the core breaks a rule
- * of docs/operations.md. */
+ * keeps its own list of open requests, remembered ids and watches and aborts when the core
+ * breaks a rule of docs/operations.md. */
 #include "rulfo.h"
 
 #include <stdbool.h>
@@ -18,6 +18,7 @@
 #define BUFFER 512
 #define PING_MS 8 /* with the link check: a step of 2 ms */
 #define SILENT_MS 20
+#define WATCHES 2
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 
@@ -55,6 +56,13 @@ typedef struct {
     bool link_check;  /* this peer was made with the link check */
     bool linked;      /* the greeting of this connection offered it too */
     uint64_t fed_at;  /* when bytes were last passed to rf_input */
+    bool watching[IDS];        /* watches the core has open */
+    uint64_t watch_sent[IDS];  /* the connection that carried the WATCH, 0 after it ended */
+    uint64_t watch_asked[IDS]; /* the connection that RF_EV_WATCH_SEND was given for */
+    bool seen[IDS];            /* a VALUE was taken since that WATCH */
+    uint64_t version[IDS];     /* of the newest VALUE taken */
+    size_t values;             /* RF_EV_VALUE events so far */
+    size_t ends;               /* RF_EV_WATCH_ENDED events so far */
 } world;
 
 static rf_id id_of(uint8_t n) {
@@ -63,9 +71,61 @@ static rf_id id_of(uint8_t n) {
     return id;
 }
 
+static bool same_id(const rf_id *a, uint8_t n) {
+    rf_id b = id_of(n);
+    return memcmp(a->bytes, b.bytes, sizeof b.bytes) == 0;
+}
+
+/* Whether the core sent the WATCH of `n` on the connection that is open now. */
+static bool watched_here(const world *w, uint8_t n) {
+    return w->watching[n] && w->watch_sent[n] == w->connection;
+}
+
+static size_t open_watches(const world *w) {
+    size_t count = 0;
+    for (size_t n = 0; n < IDS; n++) {
+        count += w->watching[n] ? 1 : 0;
+    }
+    return count;
+}
+
+/* The connection is over: no WATCH counts as sent on it. */
+static void link_ended(world *w) {
+    w->in_len = 0;
+    memset(w->watch_sent, 0, sizeof w->watch_sent);
+}
+
+static bool holds_values(const world *w) {
+    return (rf_capabilities(w->peer) & RF_CAP_VALUES) != 0;
+}
+
 static void check_event(world *w, const rf_event *e) {
     uint8_t n = e->id.bytes[0];
     switch (e->kind) {
+    case RF_EV_WATCH_SEND:
+        /* Rule 4: each open watch once on a connection. Rule 3: only to a holder. */
+        REQUIRE(n < IDS && same_id(&e->id, n) && w->watching[n]);
+        REQUIRE(w->watch_sent[n] != w->connection && w->watch_asked[n] != w->connection);
+        REQUIRE(holds_values(w));
+        w->watch_asked[n] = w->connection;
+        break;
+    case RF_EV_VALUE:
+        /* Only for a watch whose WATCH went out on this connection, and not after its end
+         * (rules 13 and 14). */
+        REQUIRE(n < IDS && same_id(&e->id, n) && watched_here(w, n));
+        REQUIRE(e->flags == 0 || (e->flags == RF_VALUE_NONE && e->body.len == 0));
+        /* Rule 9: the first one whatever its version, then only a higher one. */
+        REQUIRE(!w->seen[n] || e->number > w->version[n]);
+        REQUIRE(!w->clean || e->body.len == 0 || e->body.ptr[0] == (uint8_t)e->number);
+        w->seen[n] = true;
+        w->version[n] = e->number;
+        w->values++;
+        break;
+    case RF_EV_WATCH_ENDED:
+        REQUIRE(n < IDS && same_id(&e->id, n) && watched_here(w, n));
+        w->watching[n] = false;
+        w->ends++;
+        break;
     case RF_EV_REPLY:
         REQUIRE(n < IDS && w->open[n] && e->number == w->replies[n]);
         REQUIRE(w->now < w->deadline[n]); /* nothing arrives after the deadline */
@@ -121,7 +181,7 @@ static void read_input(world *w) {
         if (event.kind == RF_EV_REQUEST) {
             REQUIRE(event.key.ptr >= in && event.body.ptr + event.body.len <= in + used);
         }
-        if (event.kind == RF_EV_REPLY) {
+        if (event.kind == RF_EV_REPLY || event.kind == RF_EV_VALUE) {
             REQUIRE(event.body.ptr >= in && event.body.ptr + event.body.len <= in + used);
         }
         check_event(w, &event);
@@ -133,7 +193,7 @@ static void read_input(world *w) {
                 /* A well-formed stream is never a protocol error, apart from a late CLOCK. */
                 REQUIRE(!w->clean || status == RF_ERR_STATE || status == RF_ERR_HANDSHAKE ||
                         status == RF_ERR_SILENT);
-                w->in_len = 0;
+                link_ended(w);
             }
             return;
         }
@@ -165,6 +225,7 @@ static void check_output(world *w, size_t cap) {
         if (!w->preface_sent) {
             uint16_t capabilities = 0;
             REQUIRE(rf_preface_decode(w->sent, size, &capabilities) == RF_OK);
+            REQUIRE((capabilities & RF_CAP_VALUES) == 0);
             w->preface_sent = true;
         } else {
             rf_header header;
@@ -187,7 +248,9 @@ static void check_output(world *w, size_t cap) {
 static void frame_from(world *w, source *s) {
     uint8_t body[16] = {0};
     rf_frame frame = {0};
-    frame.kind = (uint8_t)(1 + take(s) % 5);
+    static const uint8_t kinds[] = {RF_REQUEST, RF_REPLY, RF_END,   RF_CLOCK,
+                                    RF_PING,    RF_WATCH, RF_VALUE, RF_UNWATCH};
+    frame.kind = kinds[take(s) % sizeof kinds];
     frame.flags = (uint8_t)(take(s) % 4);
     frame.id = id_of((uint8_t)(take(s) % IDS));
     frame.argument = take(s) % 2 ? take(s) % 4 : w->now + take(s);
@@ -197,10 +260,23 @@ static void frame_from(world *w, source *s) {
     } else if (frame.kind == RF_REPLY) {
         frame.flags &= RF_REPLY_ERROR;
     }
-    if (frame.kind == RF_REQUEST || frame.kind == RF_REPLY) {
+    if (frame.kind == RF_WATCH) {
+        frame.key = (rf_bytes){.ptr = (const uint8_t *)"k", .len = 1};
+    }
+    if (frame.kind == RF_WATCH || frame.kind == RF_UNWATCH) {
+        frame.flags = 0;
+        frame.argument = 0;
+    }
+    if (frame.kind == RF_VALUE && frame.flags == 3) {
+        frame.flags = RF_VALUE_REFUSED;
+    }
+    if (frame.kind == RF_REQUEST || frame.kind == RF_REPLY ||
+        (frame.kind == RF_VALUE && frame.flags == 0)) {
         body[0] = (uint8_t)frame.argument;
         frame.body = (rf_bytes){.ptr = body, .len = take(s) % sizeof body};
-    } else if (frame.flags != 0) {
+    } else if (frame.flags != 0 && frame.kind != RF_VALUE) {
+        frame.argument = 0;
+    } else if (frame.flags == RF_VALUE_REFUSED) {
         frame.argument = 0;
     }
     if (frame.kind == RF_CLOCK || frame.kind == RF_PING) {
@@ -218,22 +294,41 @@ static void frame_from(world *w, source *s) {
     if (!w->greeted || frame.kind == RF_CLOCK || (frame.kind == RF_PING && !w->linked)) {
         w->clean = false;
     }
+    /* This side holds no values: a WATCH or an UNWATCH to it is a protocol error. */
+    if (frame.kind == RF_WATCH || frame.kind == RF_UNWATCH) {
+        w->clean = false;
+    }
     /* In two pieces: the first can end inside the header, the key or the body. */
     size_t first = take(s) % (written + 1);
     if (first > BUFFER - w->in_len || written > BUFFER - w->in_len) {
         return;
     }
+    /* A VALUE that the core reads now, with nothing before it: what must come of it. */
+    bool lone = frame.kind == RF_VALUE && w->clean && w->in_len == 0;
+    uint8_t watch = frame.id.bytes[0];
+    bool answers = lone && watched_here(w, watch);
+    bool ends = answers && frame.flags == RF_VALUE_REFUSED;
+    /* Rule 9: the first VALUE after a WATCH whatever its version, then only a higher one. */
+    bool taken = answers && !ends && (!w->seen[watch] || frame.argument > w->version[watch]);
+    size_t values = w->values;
+    size_t ended = w->ends;
     if (frame.kind == RF_REQUEST && frame.flags == 0) {
         w->unmarked[frame.id.bytes[0]]++;
     }
     REQUIRE(put(w, out, first));
     read_input(w);
     REQUIRE(put(w, out + first, written - first) || !w->clean);
+    if (lone) {
+        read_input(w);
+        REQUIRE(w->in_len == 0);
+        REQUIRE(w->values - values == (taken ? 1u : 0u));
+        REQUIRE(w->ends - ended == (ends ? 1u : 0u)); /* rule 13 */
+    }
 }
 
 static void connect(world *w) {
     w->connection++;
-    w->in_len = 0;
+    link_ended(w);
     w->greeted = false;
     w->clean = true;
     w->sent_len = 0;
@@ -252,14 +347,105 @@ static void poll_all(world *w) {
             REQUIRE(w->link_check && w->now - w->fed_at > SILENT_MS);
         }
         if (event.kind == RF_EV_CLOSE) {
-            w->in_len = 0;
+            link_ended(w);
         }
     } while (event.kind != RF_EV_NONE);
 }
 
+/* A header that the core wrote goes on the wire now: nothing of the core may wait before it. */
+static void expect_header(world *w, const uint8_t *header, uint8_t kind, uint8_t n,
+                          rf_header *read) {
+    uint8_t byte;
+    REQUIRE(rf_output(w->peer, &byte, 1) == 0);
+    REQUIRE(rf_header_decode(header, RF_HEADER_SIZE, 64, read) == RF_OK);
+    REQUIRE(read->kind == kind && same_id(&read->id, n));
+}
+
+static bool untouched(const uint8_t *header) {
+    for (size_t i = 0; i < RF_HEADER_SIZE; i++) {
+        if (header[i] != 0xAA) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void call_watch(world *w, source *s, uint8_t n) {
+    static const uint8_t not_utf8[] = {0xFF};
+    uint8_t pick = (uint8_t)(take(s) % 8);
+    rf_bytes key = {.ptr = (const uint8_t *)"k", .len = 1};
+    if (pick == 0) {
+        key = (rf_bytes){.ptr = NULL, .len = 0};
+    } else if (pick == 1) {
+        key = (rf_bytes){.ptr = not_utf8, .len = 1};
+    }
+    uint8_t header[RF_HEADER_SIZE];
+    memset(header, 0xAA, sizeof header);
+    bool known = w->watching[n];
+    bool room = known || open_watches(w) < WATCHES;
+    rf_status status = rf_watch(w->peer, id_of(n), key, header);
+    rf_header read;
+    switch (status) {
+    case RF_OK:
+        /* Rule 3: only to a holder. Rule 4: once on a connection. */
+        REQUIRE(pick > 1 && room && holds_values(w) && !watched_here(w, n));
+        expect_header(w, header, RF_WATCH, n, &read);
+        REQUIRE(read.key_len == 1 && read.body_len == 0 && read.argument == 0);
+        w->watching[n] = true;
+        w->watch_sent[n] = w->connection;
+        w->seen[n] = false;
+        break;
+    case RF_OFFLINE:
+        REQUIRE(pick > 1 && room && !watched_here(w, n) && untouched(header));
+        if (!known) {
+            w->watching[n] = true;
+            w->watch_sent[n] = 0;
+            w->watch_asked[n] = 0;
+        }
+        break;
+    case RF_ERR_STATE:
+        REQUIRE(watched_here(w, n) && untouched(header));
+        break;
+    case RF_ERR_FULL:
+        REQUIRE(!room && untouched(header));
+        break;
+    case RF_ERR_KEY:
+        REQUIRE(pick <= 1 && untouched(header));
+        break;
+    default:
+        REQUIRE(status == RF_WOULD_BLOCK && holds_values(w) && untouched(header));
+        break;
+    }
+}
+
+static void call_unwatch(world *w, uint8_t n) {
+    uint8_t header[RF_HEADER_SIZE];
+    memset(header, 0xAA, sizeof header);
+    rf_status status = rf_unwatch(w->peer, id_of(n), header);
+    rf_header read;
+    switch (status) {
+    case RF_OK:
+        /* Rule 14: an UNWATCH only when the WATCH was sent on this connection. */
+        REQUIRE(watched_here(w, n));
+        expect_header(w, header, RF_UNWATCH, n, &read);
+        w->watching[n] = false;
+        break;
+    case RF_OFFLINE:
+        REQUIRE(w->watching[n] && !watched_here(w, n) && untouched(header));
+        w->watching[n] = false;
+        break;
+    case RF_WOULD_BLOCK:
+        REQUIRE(watched_here(w, n) && untouched(header));
+        break;
+    default:
+        REQUIRE(status == RF_ERR_UNKNOWN_ID && !w->watching[n] && untouched(header));
+        break;
+    }
+}
+
 static void call(world *w, source *s) {
     uint8_t header[RF_HEADER_SIZE];
-    uint8_t op = (uint8_t)(take(s) % 16);
+    uint8_t op = (uint8_t)(take(s) % 18);
     uint8_t n = (uint8_t)(take(s) % IDS);
     switch (op) {
     case 0:
@@ -272,7 +458,7 @@ static void call(world *w, source *s) {
         break;
     case 2: { /* the greeting of the other side */
         uint8_t bytes[RF_PREFACE_SIZE + RF_HEADER_SIZE];
-        uint16_t offered = (uint16_t)(take(s) % 4);
+        uint16_t offered = (uint16_t)(take(s) % 8);
         rf_preface_encode(offered, bytes);
         rf_header clock = {.kind = RF_CLOCK, .argument = w->now};
         REQUIRE(rf_header_encode(&clock, 0, bytes + RF_PREFACE_SIZE) == RF_OK);
@@ -366,6 +552,12 @@ static void call(world *w, source *s) {
         w->open[n] = false;
         break;
     }
+    case 16:
+        call_watch(w, s, n);
+        break;
+    case 17:
+        call_unwatch(w, n);
+        break;
     default:
         (void)rf_end_again(w->peer, id_of(n), header);
         (void)rf_next_time(w->peer);
@@ -386,13 +578,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     config.max_out = link_check ? 72 : 40;
     config.max_requests = 2;
     config.max_ids = 2;
+    config.max_watches = WATCHES;
     config.max_deadline_ms = 200;
     config.handshake_ms = 100;
     config.keep_ms = 100;
     size_t memory_size = rf_peer_size(&config);
     void *memory = malloc(memory_size);
     REQUIRE(memory != NULL);
-    world w = {.now = 1000, .link_check = link_check};
+    /* Connections count from 1: 0 in `watch_sent` says "not sent". */
+    world w = {.now = 1000, .link_check = link_check, .connection = 1};
     REQUIRE(rf_peer_init(memory, memory_size, &config, &w.peer) == RF_OK);
     while (s.len > 0) {
         call(&w, &s);
@@ -403,6 +597,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     do {
         rf_poll(w.peer, w.now, &event);
         check_event(&w, &event);
+        if (event.kind == RF_EV_CLOSE) {
+            link_ended(&w);
+        }
     } while (event.kind != RF_EV_NONE);
     for (size_t n = 0; n < IDS; n++) {
         REQUIRE(!w.open[n]);

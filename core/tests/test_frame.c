@@ -156,7 +156,27 @@ static void test_header_rules(void) {
         {RF_PING, 0, 0, 0, RF_ERR_ARGUMENT},
         {RF_PING, 0x01, 0, 1, RF_ERR_FLAGS},
         {RF_PING, 0, 1, 1, RF_ERR_KEY},
-        {0x10, 0, 0, 0, RF_ERR_KIND}, /* reserved */
+        {RF_WATCH, 0, 1, 0, RF_OK},
+        {RF_WATCH, 0, 0, 0, RF_ERR_KEY},
+        {RF_WATCH, 0x01, 1, 0, RF_ERR_FLAGS},
+        {RF_WATCH, 0x80, 1, 0, RF_ERR_FLAGS},
+        {RF_WATCH, 0, 1, 1, RF_ERR_ARGUMENT},
+        {RF_VALUE, 0, 0, 0, RF_OK},
+        {RF_VALUE, 0, 0, 255, RF_OK},
+        {RF_VALUE, RF_VALUE_NONE, 0, 9, RF_OK},
+        {RF_VALUE, RF_VALUE_REFUSED, 0, 0, RF_OK},
+        {RF_VALUE, RF_VALUE_REFUSED, 0, 1, RF_ERR_ARGUMENT},
+        {RF_VALUE, RF_VALUE_NONE | RF_VALUE_REFUSED, 0, 0, RF_ERR_FLAGS},
+        {RF_VALUE, 0x04, 0, 0, RF_ERR_FLAGS},
+        {RF_VALUE, 0x80, 0, 0, RF_ERR_FLAGS},
+        {RF_VALUE, 0, 1, 0, RF_ERR_KEY},
+        {RF_UNWATCH, 0, 0, 0, RF_OK},
+        {RF_UNWATCH, 0x01, 0, 0, RF_ERR_FLAGS},
+        {RF_UNWATCH, 0, 1, 0, RF_ERR_KEY},
+        {RF_UNWATCH, 0, 0, 1, RF_ERR_ARGUMENT},
+        {0x06, 0, 0, 0, RF_ERR_KIND},
+        {0x0F, 0, 0, 0, RF_ERR_KIND},
+        {0x13, 0, 0, 0, RF_ERR_KIND}, /* reserved */
         {0xFF, 0, 0, 0, RF_ERR_KIND},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
@@ -413,7 +433,86 @@ static void test_ping(void) {
     CHECK(rf_frame_encode(&frame, MAX, out, sizeof out, &size) == RF_ERR_ARGUMENT);
 }
 
+/* WATCH and UNWATCH have no body. A VALUE has one only without a flag. */
+static void test_bodies_of_latest(void) {
+    const struct {
+        uint8_t kind, flags, key_len;
+        rf_status status;
+    } cases[] = {
+        {RF_WATCH, 0, 1, RF_ERR_BODY},
+        {RF_UNWATCH, 0, 0, RF_ERR_BODY},
+        {RF_VALUE, 0, 0, RF_OK},
+        {RF_VALUE, RF_VALUE_NONE, 0, RF_ERR_BODY},
+        {RF_VALUE, RF_VALUE_REFUSED, 0, RF_ERR_BODY},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        rf_frame frame = {.kind = cases[i].kind,
+                          .flags = cases[i].flags,
+                          .key = {.ptr = (const uint8_t *)"k", .len = cases[i].key_len},
+                          .body = {.ptr = (const uint8_t *)"x", .len = 1}};
+        uint8_t out[64];
+        size_t size = 0;
+        CHECK(rf_frame_encode(&frame, MAX, out, sizeof out, &size) == cases[i].status);
+
+        uint8_t in[RF_HEADER_SIZE + 2] = {0};
+        in[0] = (uint8_t)(cases[i].key_len + 1);
+        in[4] = cases[i].kind;
+        in[5] = cases[i].flags;
+        in[6] = cases[i].key_len;
+        in[RF_HEADER_SIZE] = 'k';
+        rf_frame read;
+        CHECK(rf_frame_decode(in, RF_HEADER_SIZE + in[0], MAX, &read, &size) == cases[i].status);
+    }
+}
+
+/* The bytes of a WATCH and of a VALUE, as docs/wire-format.md gives them. */
+static void test_known_bytes_of_latest(void) {
+    const uint8_t watch_bytes[] = {
+        0x03, 0x00, 0x00, 0x00,                         /* length */
+        0x10,                                           /* kind: WATCH */
+        0x00,                                           /* flags */
+        0x03, 0x00,                                     /* key length */
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, /* id */
+        0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* argument */
+        'a',  '/',  'b',
+    };
+    const uint8_t value_bytes[] = {
+        0x02, 0x00, 0x00, 0x00,                         /* length */
+        0x11,                                           /* kind: VALUE */
+        0x00,                                           /* flags */
+        0x00, 0x00,                                     /* key length */
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, /* id */
+        0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+        0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, /* argument: the version */
+        'h',  'i',
+    };
+    rf_frame frame;
+    size_t size = 0;
+    CHECK(rf_frame_decode(watch_bytes, sizeof watch_bytes, MAX, &frame, &size) == RF_OK);
+    CHECK(size == sizeof watch_bytes && frame.kind == RF_WATCH && frame.argument == 0);
+    CHECK(frame.key.len == 3 && memcmp(frame.key.ptr, "a/b", 3) == 0 && frame.body.len == 0);
+    CHECK(frame.id.bytes[0] == 0 && frame.id.bytes[15] == 15);
+    uint8_t out[64];
+    CHECK(rf_frame_encode(&frame, MAX, out, sizeof out, &size) == RF_OK);
+    CHECK(size == sizeof watch_bytes && memcmp(out, watch_bytes, size) == 0);
+
+    CHECK(rf_frame_decode(value_bytes, sizeof value_bytes, MAX, &frame, &size) == RF_OK);
+    CHECK(size == sizeof value_bytes && frame.kind == RF_VALUE && frame.flags == 0);
+    CHECK(frame.argument == 0x0102030405060708u && frame.key.len == 0);
+    CHECK(frame.body.len == 2 && memcmp(frame.body.ptr, "hi", 2) == 0);
+    CHECK(rf_frame_encode(&frame, MAX, out, sizeof out, &size) == RF_OK);
+    CHECK(size == sizeof value_bytes && memcmp(out, value_bytes, size) == 0);
+
+    /* The id of the three kinds is the watch id: zero is as good as any other. */
+    rf_frame unwatch = {.kind = RF_UNWATCH};
+    CHECK(rf_frame_encode(&unwatch, MAX, out, sizeof out, &size) == RF_OK);
+    CHECK(size == RF_HEADER_SIZE && out[4] == 0x12);
+}
+
 int main(void) {
+    test_bodies_of_latest();
+    test_known_bytes_of_latest();
     test_preface();
     test_known_bytes();
     test_every_prefix_needs_more();

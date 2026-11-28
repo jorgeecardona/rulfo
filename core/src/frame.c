@@ -130,6 +130,39 @@ static rf_status check_header(const rf_header *header) {
             return RF_ERR_ID;
         }
         return header->argument == 0 ? RF_ERR_ARGUMENT : RF_OK;
+    case RF_WATCH:
+        if (flags != 0) {
+            return RF_ERR_FLAGS;
+        }
+        if (key_len == 0) {
+            return RF_ERR_KEY;
+        }
+        if (body_len != 0) {
+            return RF_ERR_BODY;
+        }
+        return header->argument != 0 ? RF_ERR_ARGUMENT : RF_OK;
+    case RF_VALUE:
+        if (flags != 0 && flags != RF_VALUE_NONE && flags != RF_VALUE_REFUSED) {
+            return RF_ERR_FLAGS;
+        }
+        if (key_len != 0) {
+            return RF_ERR_KEY;
+        }
+        if (flags != 0 && body_len != 0) {
+            return RF_ERR_BODY;
+        }
+        return flags == RF_VALUE_REFUSED && header->argument != 0 ? RF_ERR_ARGUMENT : RF_OK;
+    case RF_UNWATCH:
+        if (flags != 0) {
+            return RF_ERR_FLAGS;
+        }
+        if (key_len != 0) {
+            return RF_ERR_KEY;
+        }
+        if (body_len != 0) {
+            return RF_ERR_BODY;
+        }
+        return header->argument != 0 ? RF_ERR_ARGUMENT : RF_OK;
     default:
         return RF_ERR_KIND;
     }

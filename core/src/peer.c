@@ -37,10 +37,21 @@ typedef struct {
     bool marked; /* that copy was marked as sent again */
 } taken;
 
+/* A watch this side opened. It outlives a connection. */
+typedef struct {
+    rf_id id;
+    uint64_t last_version; /* of the newest VALUE taken on `seen_on` */
+    uint64_t sent_on;      /* the connection that carried its WATCH */
+    uint64_t asked_on;     /* the connection that RF_EV_WATCH_SEND was given for */
+    uint64_t seen_on;      /* the connection of the newest VALUE taken */
+    bool used;
+} watch;
+
 struct rf_peer {
     rf_config config;
     request *requests; /* config.max_requests slots */
     taken *ids;        /* config.max_ids slots */
+    watch *watches;    /* config.max_watches slots */
     uint64_t connection; /* counts calls of rf_connected, the first is 1 */
 
     /* The current connection. Everything here is reset by rf_connected. */
@@ -76,7 +87,8 @@ void rf_config_default(rf_config *config) {
                           .max_ids = 4096,
                           .max_deadline_ms = 3600000,
                           .ping_ms = 0,
-                          .silent_ms = 30000};
+                          .silent_ms = 30000,
+                          .max_watches = 64};
 }
 
 size_t rf_peer_size(const rf_config *config) {
@@ -92,6 +104,7 @@ size_t rf_peer_size(const rf_config *config) {
     uint64_t size = sizeof(struct rf_peer);
     size += (uint64_t)config->max_requests * sizeof(request);
     size += (uint64_t)config->max_ids * sizeof(taken);
+    size += (uint64_t)config->max_watches * sizeof(watch);
     size += config->max_out;
 #if SIZE_MAX <= UINT32_MAX
     if (size > SIZE_MAX) {
@@ -120,7 +133,11 @@ rf_status rf_peer_init(void *memory, size_t len, const rf_config *config, rf_pee
     for (uint32_t i = 0; i < config->max_ids; i++) {
         made->ids[i] = (taken){.used = false};
     }
-    made->out = (uint8_t *)(made->ids + config->max_ids);
+    made->watches = (watch *)(void *)(made->ids + config->max_ids);
+    for (uint32_t i = 0; i < config->max_watches; i++) {
+        made->watches[i] = (watch){.used = false};
+    }
+    made->out = (uint8_t *)(made->watches + config->max_watches);
     *peer = made;
     return RF_OK;
 }
@@ -525,6 +542,120 @@ rf_status rf_end_again(rf_peer *peer, rf_id id, uint8_t header[RF_HEADER_SIZE]) 
     return answer_header(peer, RF_END, 0, id, t->replies, 0, header);
 }
 
+static watch *find_watch(rf_peer *peer, const rf_id *id) {
+    for (uint32_t i = 0; i < peer->config.max_watches; i++) {
+        watch *w = &peer->watches[i];
+        if (w->used && memcmp(w->id.bytes, id->bytes, sizeof id->bytes) == 0) {
+            return w;
+        }
+    }
+    return NULL;
+}
+
+static watch *free_watch(rf_peer *peer) {
+    for (uint32_t i = 0; i < peer->config.max_watches; i++) {
+        if (!peer->watches[i].used) {
+            return &peer->watches[i];
+        }
+    }
+    return NULL;
+}
+
+/* Whether a WATCH can be sent now: a WATCH goes only to a side that holds values (rule 3). */
+static bool can_watch(const rf_peer *peer) {
+    return peer->link == LINK_READY && (peer->capabilities & RF_CAP_VALUES) != 0;
+}
+
+rf_status rf_watch(rf_peer *peer, rf_id id, rf_bytes key, uint8_t header[RF_HEADER_SIZE]) {
+    watch *open = find_watch(peer, &id);
+    bool sends = can_watch(peer);
+    if (sends && open != NULL && open->sent_on == peer->connection) {
+        return RF_ERR_STATE;
+    }
+    watch *slot = open != NULL ? open : free_watch(peer);
+    if (slot == NULL) {
+        return RF_ERR_FULL;
+    }
+    if (rf_key_check(key) != RF_OK) {
+        return RF_ERR_KEY;
+    }
+    /* Also without a connection: a key that cannot be sent is not recorded. */
+    rf_header frame = {.kind = RF_WATCH, .id = id, .key_len = key.len};
+    uint8_t bytes[RF_HEADER_SIZE];
+    rf_status status = rf_header_encode(&frame, peer->config.max_length, bytes);
+    if (status != RF_OK) {
+        return status;
+    }
+    if (sends && peer->out_len > 0) {
+        return RF_WOULD_BLOCK;
+    }
+    if (open == NULL) {
+        *slot = (watch){.id = id, .used = true};
+    }
+    if (!sends) {
+        return RF_OFFLINE;
+    }
+    memcpy(header, bytes, sizeof bytes);
+    slot->sent_on = peer->connection;
+    return RF_OK;
+}
+
+rf_status rf_unwatch(rf_peer *peer, rf_id id, uint8_t header[RF_HEADER_SIZE]) {
+    watch *w = find_watch(peer, &id);
+    if (w == NULL) {
+        return RF_ERR_UNKNOWN_ID;
+    }
+    /* An UNWATCH is sent only when the WATCH was sent on this connection (rule 14). */
+    if (peer->link != LINK_READY || w->sent_on != peer->connection) {
+        w->used = false;
+        return RF_OFFLINE;
+    }
+    if (peer->out_len > 0) {
+        return RF_WOULD_BLOCK;
+    }
+    rf_header frame = {.kind = RF_UNWATCH, .id = id};
+    rf_status status = rf_header_encode(&frame, peer->config.max_length, header);
+    if (status == RF_OK) {
+        w->used = false;
+    }
+    return status;
+}
+
+static rf_status read_value(rf_peer *peer, const rf_header *header, const uint8_t *in, size_t len,
+                            size_t *used, rf_event *event) {
+    watch *w = find_watch(peer, &header->id);
+    /* A VALUE answers a WATCH of this connection. Any other one is dropped. */
+    if (w == NULL || w->sent_on != peer->connection) {
+        return drop(peer, header, len, used);
+    }
+    if (header->flags == RF_VALUE_REFUSED) {
+        /* The watch is over, and is not sent again (rule 13). */
+        w->used = false;
+        event->kind = RF_EV_WATCH_ENDED;
+        event->id = header->id;
+        *used = RF_HEADER_SIZE;
+        return RF_OK;
+    }
+    /* The first VALUE of a connection is taken whatever its version (rule 9). */
+    bool first = w->seen_on != peer->connection;
+    if (!first && header->argument <= w->last_version) {
+        return drop(peer, header, len, used);
+    }
+    size_t total = (size_t)RF_HEADER_SIZE + header->body_len;
+    if (len < total) {
+        return RF_NEED_MORE;
+    }
+    w->last_version = header->argument;
+    w->seen_on = peer->connection;
+    event->kind = RF_EV_VALUE;
+    event->id = header->id;
+    event->flags = header->flags;
+    event->number = header->argument;
+    event->body = (rf_bytes){.ptr = in + RF_HEADER_SIZE, .len = header->body_len};
+    *used = total;
+    return RF_OK;
+}
+
 /* At most one PING waits in out[]. Without room, rf_poll tries again. */
 static void queue_ping(rf_peer *peer, uint64_t now) {
     rf_header ping = {.kind = RF_PING, .argument = peer->config.ping_ms};
@@ -655,7 +786,20 @@ rf_status rf_input(rf_peer *peer, const uint8_t *in, size_t len, uint64_t now, s
         *used = RF_HEADER_SIZE;
         return RF_OK;
     }
+    if (header.kind == RF_VALUE) {
+        return read_value(peer, &header, in, len, used, event);
+    }
+    if (header.kind == RF_WATCH || header.kind == RF_UNWATCH) {
+        /* To a side whose preface has no RF_CAP_VALUES, the two are protocol errors. */
+        return close_link(peer, RF_ERR_KIND, event);
+    }
     return read_request(peer, &header, in, len, now, used, event);
+}
+
+/* Whether an open watch waits for RF_EV_WATCH_SEND on this connection (rule 4). */
+static bool to_watch_again(const rf_peer *peer, const watch *w) {
+    return can_watch(peer) && w->used && w->sent_on != peer->connection &&
+           w->asked_on != peer->connection;
 }
 
 /* Whether an open request waits for RF_EV_RESEND on this connection. */
@@ -701,6 +845,15 @@ void rf_poll(rf_peer *peer, uint64_t now, rf_event *event) {
             return;
         }
     }
+    for (uint32_t i = 0; i < peer->config.max_watches; i++) {
+        watch *w = &peer->watches[i];
+        if (to_watch_again(peer, w)) {
+            w->asked_on = peer->connection;
+            event->kind = RF_EV_WATCH_SEND;
+            event->id = w->id;
+            return;
+        }
+    }
     for (uint32_t i = 0; i < peer->config.max_ids; i++) {
         taken *t = &peer->ids[i];
         /* A handler that never ends keeps its id (rule 7). */
@@ -739,6 +892,11 @@ uint64_t rf_next_time(const rf_peer *peer) {
         const taken *t = &peer->ids[i];
         if (t->used && t->ended) {
             next = earlier(next, forget_at(peer, t));
+        }
+    }
+    for (uint32_t i = 0; i < peer->config.max_watches; i++) {
+        if (to_watch_again(peer, &peer->watches[i])) {
+            next = 0;
         }
     }
     return next;
