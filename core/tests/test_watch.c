@@ -532,12 +532,18 @@ static void test_unwatch_waits_for_the_bytes_of_the_core(void) {
     close_end(&w.a);
 }
 
-/* A WATCH or an UNWATCH to a side whose own preface has no values bit is a protocol error. */
+/* A WATCH or an UNWATCH to a side whose own preface has no values bit is a protocol error,
+ * also when that side has watches of its own. */
 static void test_watch_to_this_side_is_a_protocol_error(void) {
     const uint8_t kinds[] = {RF_WATCH, RF_UNWATCH};
     for (size_t i = 0; i < sizeof kinds; i++) {
+        rf_config config;
+        rf_config_default(&config);
+        config.max_watched = 0;
         watcher w;
-        start(&w, 2);
+        open_end(&w.a, &config);
+        greet(&w, 0, HOLDER);
+        CHECK(watch_it(&w, 2) == RF_OK);
         rf_frame frame = {.kind = kinds[i], .id = id_of(1)};
         if (kinds[i] == RF_WATCH) {
             frame.key = some_key;

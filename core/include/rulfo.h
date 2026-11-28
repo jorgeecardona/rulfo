@@ -61,7 +61,8 @@ typedef enum {
     RF_ERR_UNKNOWN_ID, /* no request with this id was taken, or it is forgotten */
     RF_OFFLINE,        /* not an error: recorded; keep the body, send nothing */
     RF_DROPPED,        /* not an error: the refusal is not sent */
-    RF_ERR_SILENT      /* the other side sent nothing for longer than the limit */
+    RF_ERR_SILENT,     /* the other side sent nothing for longer than the limit */
+    RF_ERR_WATCH       /* a WATCH with an id that is watched on this connection */
 } rf_status;
 
 typedef enum {
@@ -175,12 +176,13 @@ rf_status rf_frame_encode(const rf_frame *frame, uint32_t max_length, uint8_t *o
  * The core keeps no key and no body. A call that fails changes nothing.
  *
  * Frames of the core. rf_connected, rf_input and rf_poll can queue bytes that the core made:
- * the preface, the CLOCK, a PING and a busy END. No event and no status says so. After every
- * call of these three, call rf_output until it returns 0 and give the bytes to the transport,
- * also when the host has nothing of its own to send. A host that takes them only before its
- * next header leaves the other side without its busy END or its PING. rf_output can be called
- * with any `cap`: a frame taken in pieces is still one frame on the wire, so send the pieces in
- * order and put nothing between them. While bytes wait, a call that writes a header returns
+ * the preface, the CLOCK, a PING, a busy END, and the VALUE that refuses a watch. No event and
+ * no status says so. After every call of these three, call rf_output until it returns 0 and
+ * give the bytes to the transport, also when the host has nothing of its own to send. A host
+ * that takes them only before its next header leaves the other side without its refusal or its
+ * PING: a refused watcher then waits for a value for ever. rf_output can be called with any
+ * `cap`: a frame taken in pieces is still one frame on the wire, so send the pieces in order
+ * and put nothing between them. While bytes wait, a call that writes a header returns
  * RF_WOULD_BLOCK.
  *
  * Frames must not interleave on the wire. Hold one write lock from the call that writes a header
@@ -213,9 +215,12 @@ typedef struct {
     /* Link check (docs/operations.md): 0 disables it. When > 0, silent_ms must also be > 0. */
     uint32_t ping_ms;         /* how often to send a PING. 0, the default: no link check */
     uint32_t silent_ms;       /* silence limit; must be >= 1 when ping_ms > 0 */
-    /* latest (docs/operations.md). A slot is about 50 bytes, and calls take time in proportion
-     * to the number. */
+    /* latest (docs/operations.md). A slot is at most 56 bytes, and calls take time in
+     * proportion to the two numbers. */
     uint32_t max_watches;     /* watches this side can have open. 64 by default. 0: none */
+    /* Watches this side keeps for the other party, on one connection. 64 by default. 0: the
+     * preface has no RF_CAP_VALUES, and a WATCH or an UNWATCH is a protocol error. */
+    uint32_t max_watched;
 } rf_config;
 
 typedef enum {
@@ -241,7 +246,11 @@ typedef enum {
     RF_EV_VALUE,
     /* Watcher: the holder refused the watch `id`. Its slot is free. Do not call rf_watch with
      * `id` again, on this connection or on a later one (rule 13). */
-    RF_EV_WATCH_ENDED
+    RF_EV_WATCH_ENDED,
+    /* Holder: the other side watches `key` with `id`. Mark the watch as due and answer it
+     * with rf_value, also when nothing changed (rule 5), or end it with rf_watch_refuse. */
+    RF_EV_WATCH,
+    RF_EV_UNWATCH /* Holder: the watch `id` is over. Its slot is free */
 } rf_event_kind;
 
 typedef enum {
@@ -268,7 +277,7 @@ typedef struct {
 } rf_event;
 
 /* The default settings: 16 MiB, 1024 bytes, 5 s, 60 s, 64 requests, 4096 ids, 1 hour, no link
- * check and 64 watches. */
+ * check, 64 watches and 64 watches kept for the other party. */
 void rf_config_default(rf_config *config);
 
 /* The bytes of memory a peer with `config` needs. 0 when a setting is out of range. */
@@ -278,11 +287,13 @@ size_t rf_peer_size(const rf_config *config);
  * peer is used. RF_ERR_CONFIG or RF_ERR_MEMORY: `peer` is not set. */
 rf_status rf_peer_init(void *memory, size_t len, const rf_config *config, rf_peer **peer);
 
-/* Starts a connection. A connection that was open is forgotten. */
+/* Starts a connection. A connection that was open is forgotten, with the watches that were kept
+ * for the other party. */
 void rf_connected(rf_peer *peer, uint64_t now);
 
-/* Ends the connection. Bytes not yet taken from rf_output are dropped. The open watches of
- * this side stay: mark their values as not live (rule 11 of latest), also after RF_EV_CLOSE. */
+/* Ends the connection. Bytes not yet taken from rf_output are dropped. The watches that were
+ * kept for the other party are forgotten (rule 4 of latest), also after RF_EV_CLOSE. The open
+ * watches of this side stay: mark their values as not live (rule 11). */
 void rf_disconnected(rf_peer *peer);
 
 /* Reads at most one frame (or the preface) from `in`.
@@ -292,6 +303,8 @@ void rf_disconnected(rf_peer *peer);
  * RF_NEED_MORE: nothing is consumed. Add bytes after these and call again.
  * RF_WOULD_BLOCK: nothing is consumed. Take the bytes of rf_output and call again.
  * A request that this side cannot accept is refused as busy by the core, without an event.
+ * A WATCH above max_watched is refused in the same way, with a VALUE marked refused (rule 13
+ * of latest). Both are bytes for rf_output, and both can give RF_WOULD_BLOCK.
  * RF_ERR_STATE: there is no open connection.
  * Any other status is a protocol error: `event` is RF_EV_CLOSE and the connection is over. */
 rf_status rf_input(rf_peer *peer, const uint8_t *in, size_t len, uint64_t now, size_t *used,
@@ -375,6 +388,36 @@ rf_status rf_watch(rf_peer *peer, rf_id id, rf_bytes key, uint8_t header[RF_HEAD
  * on this connection. RF_ERR_UNKNOWN_ID: no open watch. RF_WOULD_BLOCK: the watch is still
  * open; take the bytes of rf_output and call again. */
 rf_status rf_unwatch(rf_peer *peer, rf_id id, uint8_t header[RF_HEADER_SIZE]);
+
+/* ---- latest: the holder side --------------------------------------------------------------
+ *
+ * The core keeps, for one connection, the ids that the other side watches and the last version
+ * sent for each. It keeps no key, no value and no "due" mark: those are the caller's.
+ *
+ * What the caller does (docs/operations.md, rules 5 to 8):
+ *   - After RF_EV_WATCH and after each change of the key, mark the watch as due.
+ *   - Serve a due watch only when the transport has room: the bytes that it has not sent are
+ *     below a limit of the caller. The core does not know that number.
+ *   - Then read the store and call rf_value in one step, with no wait between the two.
+ *   - RF_ERR_STATE and RF_ERR_UNKNOWN_ID from rf_value are normal there: remove the mark.
+ */
+
+/* Writes the header of a VALUE for the watch `id`. The caller sends it, then `body_len` bytes.
+ * `flags` is 0, or RF_VALUE_NONE for a key with no value (then `body_len` is 0).
+ *
+ * The first call for `id` after its RF_EV_WATCH takes any version. After it, `version` must be
+ * higher than the one before (rule 8).
+ * RF_ERR_UNKNOWN_ID: `id` is not watched on this connection.
+ * RF_ERR_STATE: `version` is not higher than the last one sent for `id`. Send nothing.
+ * RF_ERR_FLAGS, RF_ERR_BODY, RF_ERR_LENGTH. RF_WOULD_BLOCK: take the bytes of rf_output first. */
+rf_status rf_value(rf_peer *peer, rf_id id, uint64_t version, size_t body_len, uint8_t flags,
+                   uint8_t header[RF_HEADER_SIZE]);
+
+/* Ends a watch that the caller does not serve, at any time (rule 13). Writes the header of a
+ * VALUE marked refused and frees the slot.
+ * RF_OK: send the header. RF_ERR_UNKNOWN_ID: `id` is not watched on this connection.
+ * RF_WOULD_BLOCK: the watch is still kept; take the bytes of rf_output and call again. */
+rf_status rf_watch_refuse(rf_peer *peer, rf_id id, uint8_t header[RF_HEADER_SIZE]);
 
 /* Moves up to `cap` bytes that the core wants sent into `out`. Returns how many. Call it until
  * it returns 0 after rf_connected, rf_input and rf_poll: see "Frames of the core". */

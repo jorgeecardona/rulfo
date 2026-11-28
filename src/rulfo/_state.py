@@ -98,7 +98,9 @@ def _config(config: Config) -> _CData:
         made.max_deadline_ms = round(config.max_deadline * 1000)
         made.ping_ms = round(config.ping * 1000)
         made.silent_ms = round(config.silence * 1000)
-        made.max_watches = 0  # ``latest`` is not in the Python package yet
+        # ``latest`` is not in the Python package yet: no watches, and no values bit.
+        made.max_watches = 0
+        made.max_watched = 0
     except OverflowError as error:
         msg = f"a setting is out of range: {config}"
         raise ValueError(msg) from error

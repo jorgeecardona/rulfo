@@ -32,6 +32,9 @@ add_test(NAME replier COMMAND test_replier)
 add_executable(test_watch tests/test_watch.c)
 target_link_libraries(test_watch PRIVATE rulfo)
 add_test(NAME watch COMMAND test_watch)
+add_executable(test_holder tests/test_holder.c)
+target_link_libraries(test_holder PRIVATE rulfo)
+add_test(NAME holder COMMAND test_holder)
 
 if(RULFO_FUZZ)
   # Coverage counters in the library, the fuzzer's main in the target.
