@@ -388,3 +388,46 @@ peer without the values bit.
 - More than 4 changes, 2 ended connections, one restart or one refusal.
 - The bytes, and the C and Python code beyond the runs in [The replay](#the-replay). `Peer` and
   `Server` are tested in `tests/test_latest.py`, not replayed.
+
+## work
+
+The model is `models/work.py`. It checks the [work rules](operations.md#work). The call is
+`Server.request_one` in `src/rulfo/_server.py`.
+
+### Run it
+
+```bash
+uv run python models/work.py
+```
+
+```bash
+uv run pytest -q tests/test_work_model.py tests/test_work.py
+```
+
+### What it checks
+
+The model has one task and 1 to 3 workers, offered in order. A worker runs the task, refuses it as
+busy, says that it has no handler, or has no connection. An answer can be lost, and the wait for a
+worker can end at any time.
+
+| Property | Statement | Fails without |
+|---|---|---|
+| At most one | The task ran on one worker or on none. | stopping after `expired` (rule 3), a handler that refuses before any work |
+| Refused | After `busy` or `unroutable` no worker ran the task. | a handler that refuses before any work |
+
+The tests also show that these states can happen: the second worker runs a task that the first
+refused, each of the four outcomes, and an `expired` task that ran.
+
+### The code
+
+`tests/test_work.py` runs `Server.request_one` with every mix of up to 3 workers that run, refuse
+as busy, have no handler, have no connection or never end. For each mix it compares the outcome and
+the worker that ran the task with the rules. It does not replay runs of the model.
+
+### What it does not prove
+
+- A copy sent again after a reconnect, and a refusal of such a copy. The
+  [request model](#request) checks these for each connection.
+- Calls that run at the same time, and whose turn it is.
+- A worker that is offered the same task under two names.
+

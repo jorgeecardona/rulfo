@@ -517,6 +517,15 @@ class Peer:
         pending = _Pending(asyncio.get_running_loop().create_future())
         return await self._call(os.urandom(_ID_SIZE), key, body, deadline, pending)
 
+    async def _offer(self, request_id: bytes, key: str, body: bytes, deadline: int) -> Result:
+        """``request`` with an id and deadline that ``Server.request_one`` chose.
+
+        The first copy on this ``Peer``, so a wait that ends early sends a STOP (rule 17):
+        the caller offers the id to nobody after that.
+        """
+        pending = _Pending(asyncio.get_running_loop().create_future())
+        return await self._call(request_id, key, body, deadline, pending)
+
     async def request_copy(
         self,
         request_id: bytes,

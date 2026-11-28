@@ -1,7 +1,7 @@
 # Operations
 
-This page lists what a program can ask rulfo to do. `request`, the link check and `latest` are
-designed and built. The bytes are in [Wire format](wire-format.md).
+This page lists what a program can ask rulfo to do. `request`, the link check, `latest` and
+`work` are designed and built. The bytes are in [Wire format](wire-format.md).
 
 ## request
 
@@ -274,11 +274,39 @@ Limits:
   raises `CallError`.
 - Nobody tells the program who watches. There is no "last watcher left" event.
 
+## work
+
+A program gives one task to one of several workers. `work` is a call on top of
+[`request`](#request): no frame of its own, and nothing that a worker has to add.
+
+In the Python package it is `Server.request_one`: see
+[One task for one of several workers](server.md#one-task-for-one-of-several-workers).
+
+Rules:
+
+1. A task is one request with one id and one deadline. It is offered to one worker at a time, in
+   the order that the caller gives, starting after the worker of the last offer.
+2. The next worker is tried only after `busy` or `unroutable`: the worker before it did not run
+   the task. A worker without a connection is passed over.
+3. After `completed` or `expired` nothing more is tried. After `expired` the task may have run.
+4. When no worker took the task, the outcome is `busy` if one of them refused it as busy, and
+   `unroutable` otherwise.
+
+So a task runs at most once. [The model](model.md#work) checks it.
+
+Limits:
+
+- rulfo does not check that a refusal is true. A handler that says busy says that it did nothing:
+  one that does a part of the task first lets the next worker do it again.
+- No task is kept after its deadline, and no worker asks for one. There is no queue.
+- No task runs "at least once". After `expired` the caller decides what to do.
+- A refusal that is lost with its connection ends the call `expired`, although nothing ran.
+- A worker that takes no more bytes keeps the call waiting: the next one is not tried.
+
 ## Planned and not planned
 
-`request`, the link check and `latest` are built.
-`work` has no frames, rules or model yet. A rule is written and checked in a model before its
-code.
+`request`, the link check, `latest` and `work` are built. A rule is written and checked in a
+model before its code.
 
 | Need | Covered by | What it states |
 |---|---|---|
@@ -287,7 +315,7 @@ code.
 | Learn that the other side is gone | a link check (PING), built | "Gone" is reported only after the connection ended, or stayed silent for longer than a limit. |
 | Stop work that nobody waits for | [STOP](#stopping-a-request) of `request`, built | A replier that reads the STOP cancels the handler and sends nothing more. A STOP can be lost: nothing says that it arrived. |
 | Who is connected | [`presence_key`](server.md#who-is-connected) of `Server`, built | A `latest` value with the names that have a connection. |
-| A task for one of several workers (PUSH/PULL) | `work`, waits for a program that needs it | A task is offered until it is acknowledged, so it can run twice. |
+| A task for one of several workers (PUSH/PULL) | [`work`](#work), built | A task runs on at most one worker. It is not queued and not kept after its deadline. |
 
 The shape that `latest` and the link check keep:
 

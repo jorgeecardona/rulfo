@@ -134,3 +134,18 @@ needs:
       - "test:tests/test_request_reply_model.py::test_a_process_that_sends_a_stop_when_it_is_replaced_stops_the_new_one"
       - "test:tests/test_request_reply_model.py::test_forgetting_the_id_at_the_stop_runs_a_late_copy_again"
       - "test:tests/test_peer_state_walk.py::test_random_runs_with_requesters_that_stop_waiting"
+
+  - id: RF-17
+    text: >
+      When one of several workers can do a task, the developer can give it to one that takes it,
+      and the task never runs on two of them.
+    sources:
+      - {kind: assumption, date: 2026-11-29, locator: "docs/operations.md#work"}
+    proofs:
+      - "test:tests/test_work.py::test_every_mix_of_workers_runs_the_task_at_most_once"
+      - "test:tests/test_work.py::test_tasks_go_to_the_workers_in_turn"
+      - "test:tests/test_work.py::test_a_worker_that_leaves_during_its_task_gets_no_successor"
+      - "test:tests/test_work_model.py::test_the_design_keeps_every_invariant"
+      - "test:tests/test_work_model.py::test_trying_the_next_worker_after_expired_runs_the_task_twice"
+      - "test:tests/test_examples.py::test_the_work_example_prints_what_the_page_shows"
+

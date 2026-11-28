@@ -165,6 +165,8 @@ schema, or a language other than Python. rulfo has none of them.
   have a connection.
 - Many clients: `rulfo.Server` keeps one `Peer` for each name, and your program accepts the
   connections.
+- One task for one of several workers: `Server.request_one` passes a task on when a worker is
+  busy, and runs it at most once.
 - A request that a second process can take over: `request_copy` sends an id and a deadline that you
   stored.
 - Any ordered byte stream: TCP and unix sockets with `rulfo.StreamTransport`, and a memory
@@ -176,9 +178,9 @@ schema, or a language other than Python. rulfo has none of them.
 
 ## Limits
 
-- `request`, the link check and `latest` are built. A work queue waits for a program that
-  needs it: see
-  [Operations](https://cardona-oss.gitlab.io/rulfo/operations/#planned-and-not-planned).
+- There is no work queue. `Server.request_one` offers a task to the workers that are connected
+  now, and keeps nothing after its deadline: see
+  [Operations](https://cardona-oss.gitlab.io/rulfo/operations/#work).
 - `latest` keeps one value for each key and has no history. A watcher can skip values.
 - A `Peer` serves one remote party over one connection. `rulfo.Server` keeps one for each name.
 - rulfo does not encrypt or authenticate. Use a transport that does.

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.30] - 2026-11-29
+
+### Added
+
+- One task for one of several workers: `Server.request_one(names, key, body, timeout=)`. The
+  workers take turns. A worker that is busy or has no handler passes the task on. The task runs
+  on at most one worker, and after `expired` no other one gets it.
+
 ## [0.1.29] - 2026-11-28
 
 ### Added

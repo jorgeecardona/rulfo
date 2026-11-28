@@ -144,6 +144,35 @@ The presence example prints:
 - A list longer than `max_value` of the store (1 MiB) is not written. The server logs an error
   and keeps the earlier value.
 
+## One task for one of several workers
+
+`server.request_one` takes a list of names and gives the task to one of them: a worker that is
+busy or does not handle the key passes it on to the next.
+
+```python
+--8<-- "examples/work.py"
+```
+
+The work example prints:
+
+```text
+completed worker-1 resized a.png
+completed worker-3 resized b.png
+completed worker-1 resized c.png
+busy
+```
+
+- The task runs on at most one worker. The rules are in [work](operations.md#work).
+- The workers take turns, and each key has its own turn. `worker-2` refuses here, so `b.png` goes
+  on to `worker-3`.
+- `timeout` is one time for all offers together.
+- `expired` ends the call: the worker may have run the task, so no other one gets it.
+- A handler refuses with `raise rulfo.Busy` before it does any work. A handler that reaches
+  `max_running` of its `Peer` refuses by itself.
+- `server.request_one(server.connected, ...)` offers the task to every party that is connected.
+- Nothing is queued. When every worker is busy, the outcome is `busy`, and your program decides
+  when to try again.
+
 ## What Server does not have
 
 - No listener. Your program calls `asyncio.start_server` or its web framework.

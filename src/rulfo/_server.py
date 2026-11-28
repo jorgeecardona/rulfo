@@ -5,7 +5,8 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-from collections.abc import AsyncGenerator, Callable, Mapping
+import os
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from rulfo._peer import Handler, Peer, Stream, Watch, check_request, ended_stream, timeout_ms
@@ -14,6 +15,7 @@ from rulfo._transport import Transport
 from rulfo._types import Config, Outcome, PeerClosed, Result
 
 _log = logging.getLogger("rulfo")
+_ID_SIZE = 16  # bytes of a request id
 
 
 @dataclass(eq=False)
@@ -70,6 +72,7 @@ class Server:
         self._clock = clock
         self._parties: dict[str, _Party] = {}
         self._closed = False
+        self._offered: dict[str, str] = {}  # for each key: who request_one offered to last
         self._presence_key = presence_key
         self._announced = b"[]"
         if presence_key is not None and store is not None:
@@ -135,6 +138,73 @@ class Server:
             timeout_ms(timeout)
             return Result(Outcome.UNROUTABLE, ())
         return await party.peer.request(key, body, timeout=timeout)
+
+    async def request_one(
+        self,
+        names: Sequence[str],
+        key: str,
+        body: bytes = b"",
+        *,
+        timeout: float,  # noqa: ASYNC109 -- the deadline that goes on the wire
+    ) -> Result:
+        """Gives one task to one of ``names``: ``work`` in the operations page.
+
+        The task is one request with one id and one deadline. It is offered to one name at a
+        time, in the order of ``names``, starting after the name that the last offer for ``key``
+        went to. A name without a connection is passed over. The next name is tried only after
+        ``busy`` or ``unroutable``, which say that nothing ran. So the task runs at most once.
+
+        The outcome is that of the worker that took the task: ``completed``, or ``expired``,
+        after which nothing more is tried. ``busy``: no name took it and one of them refused it
+        as busy. ``unroutable``: no name has a connection, or none has a handler for ``key``.
+
+        Cancelling the call tells the worker that has the task, as ``Peer.request`` does.
+
+        Args:
+            names: The parties that can do the task, for example ``Server.connected``.
+            key: Which handler runs it.
+            body: The bytes for the handler.
+            timeout: Seconds until the task expires, for all offers together.
+
+        Raises:
+            TypeError: ``names`` is one string.
+            ValueError: As ``request``.
+            PeerClosed: ``aclose`` was called.
+        """
+        if self._closed:
+            raise PeerClosed
+        if isinstance(names, str):
+            msg = "names is a sequence of names, not one name"
+            raise TypeError(msg)
+        check_request(key, body, self.config.max_length)
+        lasts = timeout_ms(timeout)
+        request_id = os.urandom(_ID_SIZE)
+        deadline: int | None = None
+        busy = False
+        for name in self._in_turn(key, names):
+            if self._closed:
+                raise PeerClosed
+            party = self._parties.get(name)
+            if party is None or not party.peer.connected:
+                continue
+            if deadline is None:  # nothing waited yet: this is the time of the call
+                deadline = party.peer._clock() + lasts  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
+            self._offered[key] = name
+            result = await party.peer._offer(request_id, key, body, deadline)  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
+            if result.outcome is Outcome.BUSY:
+                busy = True
+            elif result.outcome is not Outcome.UNROUTABLE:
+                return result
+        return Result(Outcome.BUSY if busy else Outcome.UNROUTABLE, ())
+
+    def _in_turn(self, key: str, names: Sequence[str]) -> list[str]:
+        """``names`` without repeats, starting after the one offered to last for ``key``."""
+        order = list(dict.fromkeys(names))
+        last = self._offered.get(key)
+        if last not in order:
+            return order
+        start = order.index(last) + 1
+        return order[start:] + order[:start]
 
     @contextlib.asynccontextmanager
     async def stream(
