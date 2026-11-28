@@ -1,7 +1,8 @@
 # Operations
 
 This page lists what a program can ask rulfo to do. `request`, the link check and `latest` are
-designed and built. The bytes are in [Wire format](wire-format.md).
+designed and built. The STOP of `request` (rules 17 and 18) is designed and not built yet. The
+bytes are in [Wire format](wire-format.md).
 
 ## request
 
@@ -61,12 +62,44 @@ Rules:
     jump. One process with its own monotonic clock meets this rule. Several processes (several
     API replicas, or a restart that keeps open requests) need a clock they share.
 15. A requester may stop waiting for a request. It gets no outcome and no more replies, and it
-    does not send that id again. Nothing goes on the wire, so the replier may run the request to
-    its end.
+    does not send that id again. The replier may run the request to its end, unless it reads a
+    STOP (rule 17).
 16. A requester that sends a copy, when another copy may already have been sent, marks it as
     sent again. Without a connection it waits for one until the deadline: `unroutable` would say
     that nothing ran. It sends such a copy only to a replier that drops repeated ids, as in
     rule 6.
+17. A requester that stops waiting (rule 15) may send a STOP with the id, on the connection it
+    has, to a replier whose preface has the stop bit. It sends the STOP only when no other
+    process sends a copy of that id, now or later: a process that hands a request over to
+    another one sends no STOP. A STOP has no answer.
+18. A replier that reads a STOP for an id that it took, and that has no end, cancels the handler.
+    From then on it sends no reply and no end for that id, also not again after a copy marked as
+    sent again. It keeps the id as rule 7 says. It drops a STOP for an id that it does not know,
+    and for one that has ended.
+
+### Stopping a request
+
+A STOP saves work: the handler of a request that nobody waits for is cancelled. It promises
+nothing. A requester that stopped waiting cannot learn whether the handler was cancelled.
+
+A STOP stops nothing in these cases, and the handler then runs to its end or to its deadline:
+
+- The requester has no connection when it stops waiting, or the handshake is not done. No STOP
+  is sent, also not on a later connection.
+- The replier has no stop bit: rulfo 0.1.27 and older.
+- The connection ends before the replier reads the STOP.
+- The replier reads the STOP before the copy. One `rf_peer` reads one connection at a time, so
+  this needs a replier that reads a closed connection after a newer one.
+- The party has several processes. The STOP reaches the one that has the connection now.
+
+More limits:
+
+- A STOP frees no place in the store of ids. The id stays until the deadline plus the keep time.
+- The replier does not undo what the handler did before the STOP.
+- A handler that does not end when it is cancelled keeps its id and its place among the running
+  handlers. Its replies and its end are not sent.
+- Rule 17 is not checked. A process that sends a STOP for an id that another process waits for
+  stops that request: the other process gets `expired`.
 
 ### Replies lost in a reconnect
 

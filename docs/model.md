@@ -29,7 +29,7 @@ After a copy sent again with a known id, the program sends its replies again or 
 On the replier's side the deadline passes for each connection on its own, at any time: before or
 after the requester's deadline, and before or after the one of another connection.
 
-Two more faults are off by default and on in their tests:
+Three more actions are off by default and on in their tests:
 
 - A takeover (rule 16), up to 2 in the tests. The requester process is gone, with its connections
   and with what it received. A new process has the request and no connection. When it gets a
@@ -37,6 +37,10 @@ Two more faults are off by default and on in their tests:
   gets.
 - A first send without a connection. The requester sends no copy, and the outcome is
   `unroutable`.
+- A requester that stops waiting (rule 15). It gets no outcome. It sends a STOP to each replier
+  that it has a connection to (rule 17). A STOP is a frame like a copy: a drop loses it or leaves
+  it readable on the closed connection, and the replier reads it in the order it was sent. A
+  replier that reads it cancels the handler (rule 18). After it the requester sends nothing.
 
 | Property | Holds with | Fails without it |
 |---|---|---|
@@ -56,6 +60,10 @@ Two more faults are off by default and on in their tests:
 | No reply reaches the caller twice | the requester takes only the next reply number | a reply sent again is counted twice |
 | No reply reaches the caller after the outcome | late replies are dropped | a reply in flight at the deadline is delivered |
 | With no replier connected at the first send the outcome is `unroutable`, and never `expired` | the requester detects that there is no replier | the request waits and ends `expired` |
+| A requester that stopped waiting gets no outcome and takes no frame | it drops every frame of the id (rule 15) | a frame in flight gives it an outcome |
+| A replier runs one id at most once | a STOP leaves the id in the store (rule 18) | the id is forgotten at the STOP, and a copy of a closed connection is read late and runs |
+| A replier that read a STOP sends no reply and no end | the STOP ends the request on the replier (rule 18) | the handler goes on and sends frames that nobody takes |
+| A handler is stopped only when the requester that lives now stopped waiting | a process that is replaced sends no STOP (rule 17) | its STOP is read late and cancels the handler that the new process waits for |
 
 The last row and the `unroutable` row above it are checked with zero repliers, and with one
 replier that the first send does not reach. In the second case a replier exists and never runs
@@ -77,11 +85,18 @@ The tests also show that these states can happen:
 - `expired` for a takeover that never gets a connection
 - `completed` after a takeover and a refusal: the refusal answers the copy of the first process,
   so it is not sent
+- a handler stopped after its first reply, and one stopped before it started
+- a STOP for a request that has ended: nothing changes
+- a STOP lost with its connection: the handler runs to its end
+- a copy of a closed connection read after the STOP: it does not run
 
 They show that these states cannot happen:
 
 - `completed` after a retry when one of two repliers already ran the request
 - `busy` or `unroutable` after a takeover
+- an outcome for a requester that stopped waiting
+- an end from a handler that was stopped
+- a stopped handler without a STOP: with a replier that has no stop bit, and in a takeover
 
 ### The C core
 
@@ -107,8 +122,12 @@ It does not replay:
 
 ### What it does not prove
 
-- A requester that stops waiting (rule 15). It sends nothing, so the repliers behave as in a
-  run where it keeps waiting.
+- That a STOP cancels the handler. A STOP can be lost, or read before the copy, and the handler
+  then runs to its end.
+- A handler that does not end when it is cancelled. In the model a stopped handler is over. In
+  the code it keeps its id while it runs (rule 7), and the core sends none of its frames.
+- A process that sends a STOP while another process sends the same id. Rule 17 forbids it, and
+  nothing checks it.
 - Two requester processes that live at the same time (rule 16). In the model the first one is
   gone when the second one starts, and a replier has one connection at a time.
 - A takeover after the first process had its outcome. The reason it is left out: a replier is

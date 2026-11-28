@@ -17,7 +17,7 @@ from typing import Literal
 from musil import Action, LivenessResult, Model, Result, check, check_liveness
 
 type Outcome = Literal["completed", "busy", "expired", "unroutable"]
-type Phase = Literal["idle", "taken", "running", "ended", "hung", "crashed"]
+type Phase = Literal["idle", "taken", "running", "ended", "stopped", "hung", "crashed"]
 type Redeliver = Literal["never", "to_dedup", "to_all"]
 type Forget = Literal["after_every_deadline", "after_own_deadline", "when_not_running", "any_time"]
 type Repeat = Literal["after_reconnect", "any_time"]
@@ -77,6 +77,17 @@ class Rules:
     - ``may_start_unconnected``: whether the first process can have no connection when it sends.
       It sends no copy then, and the outcome is ``unroutable``.
 
+    - ``abandons``: whether the requester may stop waiting (rule 15). It then gets no outcome.
+    - ``abandon_drops``: whether it drops every frame that arrives after that.
+    - ``sends_stop``: whether it then sends a STOP to each replier that it has a connection to
+      and that has no end yet (rule 17). False is a replier without the capability bit.
+    - ``stops_at_takeover``: whether a process that another one replaces sends a STOP on its
+      connections before it goes. Rule 17 says that it does not.
+    - ``stop_silences``: whether a replier that read a STOP sends nothing more for the id
+      (rule 18). When false, the handler goes on and its frames go on the wire.
+    - ``forgets_at_stop``: whether a replier drops the id from its store when it reads a STOP.
+      Rule 18 says that it keeps it.
+
     A replier always looks up the id first: a copy with a known id never runs and is never
     refused.
     - ``forget``: when a replier may drop the id from its store. ``after_every_deadline`` is the
@@ -113,6 +124,12 @@ class Rules:
     marks_takeover: bool = True
     takeover_waits: bool = True
     may_start_unconnected: bool = False
+    abandons: bool = False
+    abandon_drops: bool = True
+    sends_stop: bool = True
+    stops_at_takeover: bool = False
+    stop_silences: bool = True
+    forgets_at_stop: bool = False
 
 
 @dataclass(frozen=True)
@@ -124,13 +141,25 @@ class Copy:
 
 
 @dataclass(frozen=True)
+class Stop:
+    """One STOP frame, and the connection it was sent on."""
+
+    conn: int
+
+
+type Sent = bool | Stop
+type Unread = Copy | Stop
+
+
+@dataclass(frozen=True)
 class Replier:
     """One replier and the frames in flight on its connections.
 
-    ``runs`` counts handler starts. ``conn`` numbers the current connection. ``inbox`` holds the
-    copies of the request on it that the replier has not read: each is ``True`` when it is marked
-    as sent again. ``old`` holds the unread copies of closed connections: a replier can still
-    read them. ``outbox`` holds frames not yet received by the requester, in send order.
+    ``runs`` counts handler starts. ``conn`` numbers the current connection. ``inbox`` holds what
+    the requester sent on it and the replier has not read, in send order: a copy of the request
+    is ``True`` when it is marked as sent again, and a ``Stop`` is a STOP. ``old`` holds the
+    unread frames of closed connections: a replier can still read them. ``outbox`` holds frames
+    not yet received by the requester, in send order.
 
     In the phase ``taken`` the replier read a copy, may still refuse it, and has not started the
     handler. ``taken`` is that copy. ``all_past`` means that the keep time ended: every deadline
@@ -140,6 +169,10 @@ class Replier:
 
     ``waiting`` means that the requester process that took over has no connection to this replier
     yet. It sent no copy to it, and every frame that the replier sends is lost.
+
+    ``stopped`` means that the replier read a STOP for a request that it had taken and that had
+    no end. In the phase ``stopped`` the handler is cancelled. ``after_stop`` counts the frames
+    that the replier sent after that. It must stay 0.
     """
 
     phase: Phase = "idle"
@@ -147,14 +180,16 @@ class Replier:
     runs: int = 0
     sent: int = 0
     conn: int = 0
-    inbox: tuple[bool, ...] = ()
-    old: tuple[Copy, ...] = ()
+    inbox: tuple[Sent, ...] = ()
+    old: tuple[Unread, ...] = ()
     outbox: tuple[Frame, ...] = ()
     taken: Copy | None = None
     past: frozenset[int] = frozenset()
     all_past: bool = False
     lost_end: bool = False
     waiting: bool = False
+    stopped: bool = False
+    after_stop: int = 0
 
 
 @dataclass(frozen=True)
@@ -173,6 +208,9 @@ class World:
     ``late`` counts replies handed to the caller after the outcome. It must stay 0.
     ``streams`` and ``outcome`` belong to the requester process that lives now. ``unconnected``
     records that a process answered ``unroutable``, or would have, for lack of a connection.
+
+    ``abandoned`` means that the requester stopped waiting (rule 15). ``after_abandon`` counts
+    the frames that it took after that. It must stay 0.
     """
 
     repliers: tuple[Replier, ...]
@@ -188,6 +226,13 @@ class World:
     retries: int = 0
     takeovers: int = 0
     unconnected: bool = False
+    abandoned: bool = False
+    after_abandon: int = 0
+
+
+def _waits(s: World) -> bool:
+    """Whether the requester still waits for the outcome."""
+    return s.outcome is None and not s.abandoned
 
 
 def _with_replier(s: World, i: int, r: Replier) -> World:
@@ -220,6 +265,22 @@ def _queued(r: Replier, *sent: Frame) -> tuple[Frame, ...]:
     return r.outbox if r.waiting else (*r.outbox, *sent)
 
 
+def _sending(r: Replier, *sent: Frame) -> Replier:
+    """``r`` after it sent the frames. After a STOP they are counted."""
+    after_stop = r.after_stop + len(sent) if r.stopped else r.after_stop
+    return replace(r, outbox=_queued(r, *sent), after_stop=after_stop)
+
+
+def _unread(item: Sent, conn: int) -> Unread:
+    return item if isinstance(item, Stop) else Copy(item, conn)
+
+
+def _copies(r: Replier, conn: int) -> bool:
+    """Whether ``r`` has an unread copy of the request that came on ``conn``."""
+    here = conn == r.conn and any(not isinstance(item, Stop) for item in r.inbox)
+    return here or any(isinstance(item, Copy) and item.conn == conn for item in r.old)
+
+
 def _closed(r: Replier, *, readable: bool) -> Replier:
     """``r`` after its connection closed. ``readable``: the requester still reads the old one."""
     lost = not readable and any(isinstance(f, End) and not f.busy for f in r.outbox)
@@ -227,7 +288,7 @@ def _closed(r: Replier, *, readable: bool) -> Replier:
         r,
         lost_end=r.lost_end or lost,
         conn=r.conn + 1,
-        old=(*r.old, *(Copy(marked, r.conn) for marked in r.inbox)),
+        old=(*r.old, *(_unread(item, r.conn) for item in r.inbox)),
         inbox=(),
         outbox=r.outbox if readable else (),
     )
@@ -243,6 +304,30 @@ def _takeover(s: World) -> World:
     return replace(
         s, repliers=repliers, streams=(Stream(),) * len(s.streams), takeovers=s.takeovers + 1
     )
+
+
+def _with_stops(s: World) -> World:
+    """``s`` after the requester sent a STOP to each replier that it still waits for."""
+    repliers = tuple(
+        r if r.waiting or st.ended else replace(r, inbox=(*r.inbox, Stop(r.conn)))
+        for r, st in zip(s.repliers, s.streams, strict=True)
+    )
+    return replace(s, repliers=repliers)
+
+
+def _abandon(rules: Rules) -> Callable[[World], World]:
+    def apply(s: World) -> World:
+        return replace(_with_stops(s) if rules.sends_stop else s, abandoned=True)
+
+    return apply
+
+
+def _read_stop(rules: Rules, r: Replier) -> Replier:
+    """``r`` after it read a STOP. One for an id that is not known, or has ended, is dropped."""
+    if not r.remembers or r.phase not in ("taken", "running"):
+        return r
+    r = replace(r, stopped=True, remembers=not rules.forgets_at_stop)
+    return replace(r, phase="stopped") if rules.stop_silences else r
 
 
 def _connect(rules: Rules, i: int) -> Callable[[World], World]:
@@ -277,7 +362,9 @@ def _receive(rules: Rules, i: int, *, old: bool = False) -> Callable[[World], Wo
         if old:
             copy, r = r.old[0], replace(r, old=r.old[1:])
         else:
-            copy, r = Copy(r.inbox[0], r.conn), replace(r, inbox=r.inbox[1:])
+            copy, r = _unread(r.inbox[0], r.conn), replace(r, inbox=r.inbox[1:])
+        if isinstance(copy, Stop):
+            return _with_replier(s, i, _read_stop(rules, r))
         repeated = rules.dedup and r.remembers
         if _is_past(r, copy.conn) or repeated:
             return _with_replier(s, i, r)
@@ -300,8 +387,10 @@ def _start(rules: Rules, i: int) -> Callable[[World], World]:
     return apply
 
 
-def _may_replay(rules: Rules, r: Replier, copy: Copy) -> bool:
+def _may_replay(rules: Rules, r: Replier, copy: Unread) -> bool:
     """Whether the program can send replies again for ``copy``, and there is something to send."""
+    if isinstance(copy, Stop) or (r.stopped and rules.stop_silences):
+        return False
     has_sent = r.sent > 0 or r.phase == "ended"
     known = rules.dedup and r.remembers and not _is_past(r, copy.conn)
     return rules.replays and copy.marked and known and has_sent
@@ -314,7 +403,7 @@ def _replay(i: int, *, old: bool = False) -> Callable[[World], World]:
         again: tuple[Frame, ...] = tuple(Reply(number) for number in range(r.sent))
         if r.phase == "ended":
             again = (*again, End(r.sent))
-        return _with_replier(s, i, replace(r, outbox=_queued(r, *again)))
+        return _with_replier(s, i, _sending(r, *again))
 
     return apply
 
@@ -340,7 +429,7 @@ def _disconnect(rules: Rules, i: int) -> Callable[[World], World]:
         again = (
             rules.repeat == "after_reconnect"
             and _resends(rules)
-            and s.outcome is None
+            and _waits(s)
             and not s.streams[i].ended
             and s.redeliveries < rules.redeliveries
         )
@@ -382,8 +471,7 @@ def _taken(r: Replier) -> Copy:
 def _reply(i: int) -> Callable[[World], World]:
     def apply(s: World) -> World:
         r = s.repliers[i]
-        outbox = _queued(r, Reply(r.sent))
-        return _with_replier(s, i, replace(r, sent=r.sent + 1, outbox=outbox))
+        return _with_replier(s, i, replace(_sending(r, Reply(r.sent)), sent=r.sent + 1))
 
     return apply
 
@@ -391,31 +479,39 @@ def _reply(i: int) -> Callable[[World], World]:
 def _end(i: int) -> Callable[[World], World]:
     def apply(s: World) -> World:
         r = s.repliers[i]
-        ended = replace(r, phase="ended", outbox=_queued(r, End(r.sent)))
+        ended = replace(_sending(r, End(r.sent)), phase="ended")
         return _with_replier(s, i, replace(ended, lost_end=r.lost_end or r.waiting))
 
     return apply
 
 
+def _took(rules: Rules, s: World, i: int, head: Frame) -> World:
+    """``s`` after the requester took ``head`` from replier ``i``."""
+    st = s.streams[i]
+    if s.outcome is not None:
+        counts_late = isinstance(head, Reply) and not rules.drops_late_replies
+        return replace(s, late=s.late + 1) if counts_late else s
+    if isinstance(head, End):
+        if rules.checks_reply_count and not head.busy and head.count != st.received:
+            return s
+        s = _with_stream(s, i, replace(st, ended=True, refused=head.busy))
+        if not all(x.ended for x in s.streams):
+            return s
+        refused = any(x.refused for x in s.streams)
+        return replace(s, outcome="busy" if refused else "completed")
+    if rules.takes_next_only and head.number != st.received:
+        return s
+    return _with_stream(s, i, replace(st, received=st.received + 1))
+
+
 def _deliver(rules: Rules, i: int) -> Callable[[World], World]:
     def apply(s: World) -> World:
-        r, st = s.repliers[i], s.streams[i]
+        r = s.repliers[i]
         head = r.outbox[0]
         s = _with_replier(s, i, replace(r, outbox=r.outbox[1:]))
-        if s.outcome is not None:
-            counts_late = isinstance(head, Reply) and not rules.drops_late_replies
-            return replace(s, late=s.late + 1) if counts_late else s
-        if isinstance(head, End):
-            if rules.checks_reply_count and not head.busy and head.count != st.received:
-                return s
-            s = _with_stream(s, i, replace(st, ended=True, refused=head.busy))
-            if not all(x.ended for x in s.streams):
-                return s
-            refused = any(x.refused for x in s.streams)
-            return replace(s, outcome="busy" if refused else "completed")
-        if rules.takes_next_only and head.number != st.received:
-            return s
-        return _with_stream(s, i, replace(st, received=st.received + 1))
+        if s.abandoned and rules.abandon_drops:
+            return s  # rule 15: no outcome and no more replies
+        return _took(rules, replace(s, after_abandon=s.after_abandon + s.abandoned), i, head)
 
     return apply
 
@@ -446,7 +542,7 @@ def _may_expire(rules: Rules, r: Replier, conn: int) -> bool:
     """Whether the deadline of ``conn`` can pass now and change what the replier does."""
     if not rules.deadline or _is_past(r, conn):
         return False
-    unread = (conn == r.conn and bool(r.inbox)) or any(c.conn == conn for c in r.old)
+    unread = _copies(r, conn)
     ran = r.remembers and r.taken is not None and r.taken.conn == conn
     return unread or (rules.forget == "after_own_deadline" and ran)
 
@@ -454,10 +550,11 @@ def _may_expire(rules: Rules, r: Replier, conn: int) -> bool:
 def _expire(rules: Rules, i: int, conn: int) -> Callable[[World], World]:
     def apply(s: World) -> World:
         r = s.repliers[i]
+        # The deadline is for the copies. A STOP is read at any time.
         r = replace(
             r,
-            inbox=() if conn == r.conn else r.inbox,
-            old=tuple(c for c in r.old if c.conn != conn),
+            inbox=tuple(x for x in r.inbox if isinstance(x, Stop)) if conn == r.conn else r.inbox,
+            old=tuple(c for c in r.old if isinstance(c, Stop) or c.conn != conn),
         )
         if rules.forget == "after_own_deadline":
             r = replace(r, past=r.past | {conn})
@@ -488,7 +585,7 @@ def _replier_actions(rules: Rules, i: int) -> list[Action[World]]:
             lambda s: (
                 bool(at(s).inbox)
                 and at(s).phase not in ("hung", "crashed")
-                and _may_replay(rules, at(s), Copy(at(s).inbox[0], at(s).conn))
+                and _may_replay(rules, at(s), _unread(at(s).inbox[0], at(s).conn))
             ),
             _replay(i),
         ),
@@ -534,7 +631,7 @@ def _replier_actions(rules: Rules, i: int) -> list[Action[World]]:
                 s.disconnects < rules.disconnects
                 and s.sent
                 and not at(s).waiting
-                and (s.outcome is None or bool(at(s).inbox) or bool(at(s).outbox))
+                and (_waits(s) or bool(at(s).inbox) or bool(at(s).outbox))
             ),
             _disconnect(rules, i),
         ),
@@ -552,7 +649,7 @@ def _replier_actions(rules: Rules, i: int) -> list[Action[World]]:
         actions.append(
             Action(
                 f"R{i}_connect",
-                lambda s: at(s).waiting and s.outcome is None,
+                lambda s: at(s).waiting and _waits(s),
                 _connect(rules, i),
             )
         )
@@ -560,7 +657,7 @@ def _replier_actions(rules: Rules, i: int) -> list[Action[World]]:
             actions.append(
                 Action(
                     f"R{i}_no_connection",
-                    lambda s: at(s).waiting and s.outcome is None,
+                    lambda s: at(s).waiting and _waits(s),
                     lambda s: replace(s, outcome="unroutable", unconnected=True),
                 )
             )
@@ -617,6 +714,21 @@ def _unroutable_did_not_run(s: World) -> bool:
     return s.outcome != "unroutable" or all(r.runs == 0 for r in s.repliers)
 
 
+def _abandoned_gets_nothing(s: World) -> bool:
+    """Rule 15: a requester that stopped waiting gets no outcome and takes no frame."""
+    return not s.abandoned or (s.outcome is None and s.after_abandon == 0)
+
+
+def _no_frame_after_stop(s: World) -> bool:
+    """Rule 18: a replier that read a STOP sends no reply and no end for the id."""
+    return all(r.after_stop == 0 for r in s.repliers)
+
+
+def _stopped_has_no_waiter(s: World) -> bool:
+    """Rule 17: a handler is stopped only when the requester that lives now stopped waiting."""
+    return s.abandoned or not any(r.stopped for r in s.repliers)
+
+
 def request_model(rules: Rules | None = None) -> Model[World]:
     """One request under ``rules``. ``Rules()`` is the design in ``docs/operations.md``."""
     rules = rules or Rules()
@@ -627,7 +739,7 @@ def request_model(rules: Rules | None = None) -> Model[World]:
         actions.append(
             Action(
                 "redeliver",
-                lambda s: s.sent and s.outcome is None and s.redeliveries < rules.redeliveries,
+                lambda s: s.sent and _waits(s) and s.redeliveries < rules.redeliveries,
                 _redeliver,
             )
         )
@@ -643,10 +755,13 @@ def request_model(rules: Rules | None = None) -> Model[World]:
         actions.append(
             Action(
                 "takeover",
-                lambda s: s.sent and s.outcome is None and s.takeovers < rules.takeovers,
-                _takeover,
+                lambda s: s.sent and _waits(s) and s.takeovers < rules.takeovers,
+                lambda s: _takeover(_with_stops(s) if rules.stops_at_takeover else s),
             )
         )
+    if rules.abandons:
+        # After it the requester sends nothing for this id: no copy, no retry and no takeover.
+        actions.append(Action("abandon", lambda s: s.sent and _waits(s), _abandon(rules)))
     if rules.retry != "never":
         actions.append(Action("retry", lambda s: _may_retry(rules, s), _retry))
     if rules.deadline:
@@ -654,7 +769,9 @@ def request_model(rules: Rules | None = None) -> Model[World]:
             Action(
                 "deadline",
                 lambda s: s.sent and not s.past_deadline,
-                lambda s: replace(s, past_deadline=True, outcome=s.outcome or "expired"),
+                lambda s: replace(
+                    s, past_deadline=True, outcome=s.outcome or (None if s.abandoned else "expired")
+                ),
                 fair="weak",
             )
         )
@@ -675,8 +792,11 @@ def request_model(rules: Rules | None = None) -> Model[World]:
             "no-reply-after-the-end": _no_reply_after_the_end,
             "unroutable-iff-no-replier": _unroutable_iff_no_replier,
             "unroutable-did-not-run": _unroutable_did_not_run,
+            "abandoned-gets-nothing": _abandoned_gets_nothing,
+            "no-frame-after-stop": _no_frame_after_stop,
+            "stopped-has-no-waiter": _stopped_has_no_waiter,
         },
-        terminal=lambda s: s.outcome is not None,
+        terminal=lambda s: not _waits(s),
     )
 
 
@@ -686,12 +806,15 @@ def check_safety(rules: Rules | None = None) -> Result[World]:
 
 
 def check_ends(rules: Rules | None = None) -> LivenessResult[World]:
-    """Check that every sent request gets an outcome, the first time and after a retry."""
+    """Check that every sent request gets an outcome, the first time and after a retry.
+
+    A requester that stopped waiting (rule 15) gets none, and counts as done.
+    """
     return check_liveness(
         request_model(rules),
-        goal=lambda s: s.outcome is not None,
+        goal=lambda s: not _waits(s),
         goal_name="the request has an outcome",
-        leadsto_from=lambda s: s.sent and s.outcome is None,
+        leadsto_from=lambda s: s.sent and _waits(s),
     )
 
 
@@ -718,6 +841,16 @@ def main() -> int:
 
     print("\n=== a takeover that does not wait for a connection ===")
     print(check_safety(Rules(takeovers=1, takeover_waits=False)))
+
+    print("\n=== a requester that stops waiting and sends a STOP ===")
+    print(check_safety(Rules(abandons=True)))
+    print(check_ends(Rules(abandons=True)))
+
+    print("\n=== a replier that forgets the id when it reads a STOP ===")
+    print(check_safety(Rules(abandons=True, forgets_at_stop=True)))
+
+    print("\n=== a process that sends a STOP when another one takes over ===")
+    print(check_safety(Rules(takeovers=1, stops_at_takeover=True)))
     return 0
 
 

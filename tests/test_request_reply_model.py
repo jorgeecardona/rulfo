@@ -389,3 +389,113 @@ def test_a_first_send_without_a_connection_is_unroutable_and_nothing_runs() -> N
         invariant="unroutable-iff-no-replier",
         via=["send_unconnected"],
     )
+
+
+STOP = Rules(abandons=True)
+
+
+@pytest.mark.parametrize(
+    "rules",
+    [
+        STOP,
+        replace(STOP, sends_stop=False),
+        replace(STOP, takeovers=1),
+        replace(STOP, refusals=2, disconnects=2, redeliveries=2),
+        replace(STOP, repliers=2, max_replies=1, crashes=0),
+    ],
+    ids=["one-replier", "no-stop-bit", "takeover", "more-faults", "two-repliers"],
+)
+def test_a_requester_that_stops_waiting_keeps_every_invariant(rules: Rules) -> None:
+    assert_ok(check_safety(rules))
+
+
+def test_a_requester_that_stops_waiting_is_done_without_an_outcome() -> None:
+    assert_ok(check_ends(STOP))
+    assert _reachable(STOP, lambda s: s.abandoned and s.past_deadline and s.outcome is None)
+    assert not _reachable(STOP, lambda s: s.abandoned and s.outcome is not None)
+
+
+def test_a_stop_cancels_a_handler_that_runs_and_one_that_did_not_start() -> None:
+    def stopped_after_a_reply(s: World) -> bool:
+        r = s.repliers[0]
+        return r.phase == "stopped" and r.runs == 1 and r.sent == 1
+
+    assert _reachable(STOP, stopped_after_a_reply)
+    assert _reachable(STOP, lambda s: s.repliers[0].phase == "stopped" and s.repliers[0].runs == 0)
+
+
+def test_a_stopped_handler_never_ends() -> None:
+    assert not _reachable(STOP, lambda s: s.repliers[0].stopped and s.repliers[0].phase == "ended")
+
+
+def test_a_stop_for_an_ended_request_changes_nothing() -> None:
+    def ended_and_read_the_stop(s: World) -> bool:
+        r = s.repliers[0]
+        return s.abandoned and r.phase == "ended" and not r.inbox and not r.old and r.conn == 0
+
+    rules = replace(STOP, disconnects=0, crashes=0, may_hang=False)
+    assert _reachable(rules, ended_and_read_the_stop)
+    assert not _reachable(rules, lambda s: s.repliers[0].stopped and s.streams[0].ended)
+
+
+def test_without_a_stop_the_handler_runs_to_its_end() -> None:
+    rules = replace(STOP, sends_stop=False)
+    assert not _reachable(rules, lambda s: s.repliers[0].stopped)
+    assert _reachable(rules, lambda s: s.abandoned and s.repliers[0].phase == "ended")
+
+
+def test_a_stop_lost_with_its_connection_stops_nothing() -> None:
+    def ended_after_the_drop(s: World) -> bool:
+        r = s.repliers[0]
+        return s.abandoned and s.disconnects == 1 and r.phase == "ended" and not r.stopped
+
+    assert _reachable(replace(STOP, redeliveries=0), ended_after_the_drop)
+
+
+def test_a_copy_read_after_the_stop_does_not_run_again() -> None:
+    def late_copy_dropped(s: World) -> bool:
+        r = s.repliers[0]
+        return r.stopped and r.runs == 1 and s.disconnects == 1 and not r.old and r.conn == 1
+
+    assert _reachable(STOP, late_copy_dropped)
+    assert not _reachable(STOP, lambda s: s.repliers[0].runs == 2)
+
+
+def test_forgetting_the_id_at_the_stop_runs_a_late_copy_again() -> None:
+    assert_violates(
+        check_safety(replace(STOP, forgets_at_stop=True)),
+        invariant="runs-at-most-once",
+        via=["R0_disconnect", "abandon", "R0_receive_old"],
+    )
+    assert_ok(check_safety(replace(STOP, forgets_at_stop=True, disconnects=0)))
+
+
+def test_a_replier_that_goes_on_after_the_stop_sends_frames_for_nobody() -> None:
+    assert_violates(
+        check_safety(replace(STOP, stop_silences=False)),
+        invariant="no-frame-after-stop",
+        via=["abandon"],
+    )
+
+
+def test_a_process_that_sends_a_stop_when_it_is_replaced_stops_the_new_one() -> None:
+    def waits_for_a_stopped_handler(s: World) -> bool:
+        return s.takeovers == 1 and s.repliers[0].stopped and s.outcome is None
+
+    assert_violates(
+        check_safety(Rules(takeovers=1, stops_at_takeover=True)),
+        invariant="stopped-has-no-waiter",
+        via=["takeover", "R0_receive_old"],
+        where=waits_for_a_stopped_handler,
+    )
+    # With rule 17 no handler is stopped while a process waits, also when the new one stops.
+    assert _reachable(replace(STOP, takeovers=1), lambda s: s.takeovers == 1 and s.abandoned)
+    assert not _reachable(Rules(takeovers=1), lambda s: s.repliers[0].stopped)
+
+
+def test_a_requester_that_reads_on_after_it_stopped_gets_an_outcome() -> None:
+    assert_violates(
+        check_safety(replace(STOP, abandon_drops=False)),
+        invariant="abandoned-gets-nothing",
+        via=["abandon", "R0_deliver"],
+    )
