@@ -742,3 +742,5 @@ uint64_t rf_next_time(const rf_peer *peer) {
     }
     return next;
 }
+
+uint16_t rf_capabilities(const rf_peer *peer) { return peer->capabilities; }

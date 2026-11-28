@@ -22,6 +22,9 @@ Every exception of rulfo is a subclass of `rulfo.RulfoError`.
 | `ValueError` | `Request.reply` | A body above `max_length`. | Send smaller replies. |
 | `RuntimeError` | `Request.reply` | The handler of this request has finished. | Call `reply` only while the handler runs. |
 
+`rulfo.Silent` is a subclass of `ProtocolError` raised by `serve` when the other side stopped
+sending for longer than `Config.silence`. Enable it by setting `Config.ping` above 0.
+
 Three status names of `ProtocolError`, from real runs:
 
 - `RF_ERR_MAGIC`: the first bytes are not rulfo. A text protocol on the same port, for example.

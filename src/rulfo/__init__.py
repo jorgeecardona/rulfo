@@ -23,9 +23,10 @@ from rulfo._types import (
     RequestReceived,
     Result,
     RulfoError,
+    Silent,
 )
 
-__version__ = "0.1.16"  # the single source of truth; pyproject reads it via [tool.hatch.version]
+__version__ = "0.1.17"  # the single source of truth; pyproject reads it via [tool.hatch.version]
 
 __all__ = [
     "Busy",
@@ -51,6 +52,7 @@ __all__ = [
     "Result",
     "RulfoError",
     "Server",
+    "Silent",
     "StreamTransport",
     "Transport",
 ]

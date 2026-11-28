@@ -1,8 +1,7 @@
 # Wire format
 
 This page defines the bytes two rulfo peers exchange. Version 1. It covers the `request`
-operation and the PING of the link check (see [Operations](operations.md)). PING and capability
-bit 1 are designed and not built: no released version sends them.
+operation and the PING of the link check (see [Operations](operations.md)).
 
 ## Transport
 

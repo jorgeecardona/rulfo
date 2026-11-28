@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Config.ping` and `Config.silence`: enable link checking. When set, both sides send PING
+  frames and close the connection when the other side stops sending for longer than `silence`
+  seconds. The Python defaults are 10 s and 30 s; the C default is off.
+- `Silent`: a subclass of `ProtocolError` raised by `serve` when the other side is silent.
+- `Peer.checked`: True when both sides announced link-check support and the connection is up.
+
 ## [0.1.14] - 2026-11-28
 
 ### Fixed

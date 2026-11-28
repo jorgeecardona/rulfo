@@ -115,6 +115,11 @@ many clients uses `rulfo.Server`, which keeps one `Peer` for each name: see [Ser
 What a connection can be (TCP, unix sockets, WebSockets, your own) is in
 [Transports](transports.md). rulfo does not encrypt or authenticate: use a transport that does.
 
+`peer.checked` is True when the connection is up and both sides announced link-check support
+(both have `Config.ping` > 0). When True, `serve` raises `Silent` if the other side stops
+sending for longer than `Config.silence`. See [Errors](errors.md) and
+[Operations](operations.md#link-check).
+
 ## Cancel
 
 - Cancelling the task that awaits `request` stops the wait. Nothing is sent: the handler on the
@@ -136,6 +141,8 @@ What a connection can be (TCP, unix sockets, WebSockets, your own) is in
 | `replay_bytes` | 16 MiB | the replies of the request that goes over are not stored |
 | `keep` | 60 s | how long an id is kept after its deadline |
 | `handshake` | 5 s | a connection that is not ready by then raises `ProtocolError` |
+| `ping` | 10 s | send a PING every this many seconds; 0 disables link checking |
+| `silence` | 30 s | close the connection after this many seconds with no byte from the other side; used when `ping` > 0 |
 
 Times are in seconds. `max_ids` limits the rate of new requests to
 `max_ids / (deadline + keep)` per second: 58 per second with 10 s deadlines.

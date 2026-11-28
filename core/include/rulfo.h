@@ -327,6 +327,10 @@ void rf_poll(rf_peer *peer, uint64_t now, rf_event *event);
  * call changes something. */
 uint64_t rf_next_time(const rf_peer *peer);
 
+/* The capabilities the other side announced in its preface. 0 before the preface is read, or
+ * when there is no connection. */
+uint16_t rf_capabilities(const rf_peer *peer);
+
 #ifdef __cplusplus
 }
 #endif

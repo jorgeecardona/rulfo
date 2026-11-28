@@ -100,7 +100,7 @@ It does not replay:
 ## link check
 
 The model is `models/link_check.py`. It checks the [link check rules](operations.md#link-check).
-The link check is not built: no code in `src/` or `core/` follows these rules yet.
+The link check rules are implemented in `src/rulfo/` and `core/`.
 
 ### Run it
 

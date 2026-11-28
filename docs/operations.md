@@ -111,8 +111,10 @@ What a replier that crashed looks like to the requester: no end arrives, and the
 
 ## link check
 
-A side learns that the other side is silent, and closes the connection. This is designed and
-checked in a [model](model.md#link-check). It is not built: no released version sends a PING.
+A side learns that the other side is silent, and closes the connection. This is designed,
+checked in a [model](model.md#link-check), and built in the Python package via
+`Config.ping` and `Config.silence`. The C default is off (ping_ms = 0); the Python defaults
+are 10 s and 30 s.
 
 Both sides send a PING frame (see [Wire format](wire-format.md#kinds)) from time to time. A side
 that reads nothing for too long reports the other side as silent. That means one of three things,
@@ -159,7 +161,7 @@ of them yet. A rule is written and checked in a model before its code.
 |---|---|---|
 | Request and reply, a query, a batch with an acknowledgement | `request`, built | One of the four outcomes. |
 | The newest value of a key, state pushed to many parties | `latest`, planned next | A subscriber that stays connected ends with the newest version of each key. Versions never go back. Values in between can be skipped. Memory is one value for each key. |
-| Learn that the other side is gone | a link check (PING), designed and modelled but not built yet | "Gone" is reported only after the connection ended, or stayed silent for longer than a limit. |
+| Learn that the other side is gone | a link check (PING), built | "Gone" is reported only after the connection ended, or stayed silent for longer than a limit. |
 | A task for one of several workers (PUSH/PULL) | `work`, waits for a program that needs it | A task is offered until it is acknowledged, so it can run twice. |
 
 The shape that `latest` and the link check keep:

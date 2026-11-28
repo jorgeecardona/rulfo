@@ -123,7 +123,9 @@ reaches before then, as in the
 - No callback when a client connects or disconnects. Your `accept` function knows both: it
   runs before `serve` and after `serve` returns.
 - No request to all clients. Loop over `server.connected` and call `request` for each name.
-- No list of the names that are away. `connected` has only the names with a connection.
+- No list of the names that are away. `connected` has only the names with a connection. A
+  silent client whose connection closes leaves `connected`; a request to that name returns
+  `unroutable` until it connects again.
 - No limit on the number of clients. Count them in `accept` if you need one.
 - No state outside the process. Two server processes do not share clients or ids.
 

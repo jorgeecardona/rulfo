@@ -11,6 +11,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 
+from rulfo._core import lib
 from rulfo._state import PeerState
 from rulfo._transport import Transport
 from rulfo._types import (
@@ -29,6 +30,7 @@ from rulfo._types import (
     RequestReceived,
     Result,
     RulfoError,
+    Silent,
 )
 
 _log = logging.getLogger("rulfo")
@@ -200,6 +202,13 @@ class Peer:
     def idle(self) -> bool:
         """No open request, running handler or kept id: dropping the ``Peer`` loses nothing."""
         return self._state.idle and not self._running and not self._calls
+
+    @property
+    def checked(self) -> bool:
+        """Whether both sides announced link-check support and the connection is up."""
+        if self._link is None:
+            return False
+        return bool(lib.rf_capabilities(self._state._peer) & lib.RF_CAP_LINK_CHECK)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
 
     async def wait_connected(self) -> None:
         """Returns when a request can be sent. Limit the wait with ``asyncio.timeout``.
@@ -507,7 +516,8 @@ class Peer:
                     self._notify()
                 case Closed(status):
                     if self._link is not None:
-                        self._link.error = ProtocolError(status)
+                        err = Silent(status) if status == "RF_ERR_SILENT" else ProtocolError(status)
+                        self._link.error = err
                         self._link.stop.set()
                 case ReplyReceived(request_id, number, body, error):
                     if pending := self._pending.get(request_id):

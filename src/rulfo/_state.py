@@ -76,7 +76,12 @@ def _bytes(data: _CData) -> bytes:
 def _config(config: Config) -> _CData:
     made = ffi.new("rf_config *")
     lib.rf_config_default(made)
-    made.ping_ms = 0
+    if config.ping < 0:
+        msg = "ping cannot be negative"
+        raise ValueError(msg)
+    if config.ping > 0 and config.silence <= 0:
+        msg = "silence must be above 0 when ping is set"
+        raise ValueError(msg)
     if min(config.replay_bytes, config.replay_bytes_per_request) < 0:
         msg = "a replay limit cannot be negative"
         raise ValueError(msg)
@@ -87,6 +92,8 @@ def _config(config: Config) -> _CData:
         made.max_requests = config.max_requests
         made.max_ids = config.max_ids
         made.max_deadline_ms = round(config.max_deadline * 1000)
+        made.ping_ms = round(config.ping * 1000)
+        made.silent_ms = round(config.silence * 1000)
     except OverflowError as error:
         msg = f"a setting is out of range: {config}"
         raise ValueError(msg) from error

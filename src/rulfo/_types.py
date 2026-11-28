@@ -36,6 +36,10 @@ class Config:
     replay_bytes_per_request: int = _MIB
     max_running: int = 64
     send_buffer: int = _MIB
+    ping: float = 10.0
+    """Send a PING every this many seconds. 0 disables link checking."""
+    silence: float = 30.0
+    """Close the connection after this many seconds with no byte arriving. Used when ping > 0."""
 
 
 class Outcome(enum.Enum):
@@ -125,6 +129,10 @@ class ProtocolError(RulfoError):
     def __init__(self, status: str) -> None:
         super().__init__(status)
         self.status = status
+
+
+class Silent(ProtocolError):  # noqa: N818
+    """The other side stopped sending for longer than the silence limit."""
 
 
 class CallError(RulfoError):

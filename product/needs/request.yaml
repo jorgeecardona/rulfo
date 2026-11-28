@@ -93,3 +93,13 @@ needs:
       - {kind: secondary, date: 2026-11-27, locator: "README.md#key-features"}
     proofs:
       - "test:tests/test_conformance.py::test_peer_state_replays_the_model"
+
+  - id: RF-10
+    text: >
+      When a connection goes silent, the developer can learn that the other side stopped sending
+      and have the connection closed, without waiting for the deadline of an open request.
+    sources:
+      - {kind: assumption, date: 2026-11-28, locator: "docs/operations.md#link-check"}
+    proofs:
+      - "test:tests/test_link_check.py::test_timer_runs_with_no_open_requests"
+      - "test:tests/test_link_check.py::test_half_frame_then_silence_raises_closed"
