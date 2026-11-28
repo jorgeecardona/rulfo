@@ -3,6 +3,7 @@
 from rulfo._peer import Handler, Peer, Request, Stream
 from rulfo._server import Server
 from rulfo._state import PeerState
+from rulfo._store import Store
 from rulfo._transport import StreamTransport, Transport
 from rulfo._types import (
     Busy,
@@ -25,9 +26,15 @@ from rulfo._types import (
     RulfoError,
     Silent,
     StreamStalled,
+    Value,
+    ValueReceived,
+    WatchClosed,
+    WatchEnded,
+    WatchReceived,
+    WatchState,
 )
 
-__version__ = "0.1.23"  # the single source of truth; pyproject reads it via [tool.hatch.version]
+__version__ = "0.1.24"  # the single source of truth; pyproject reads it via [tool.hatch.version]
 
 __all__ = [
     "Busy",
@@ -54,8 +61,15 @@ __all__ = [
     "RulfoError",
     "Server",
     "Silent",
+    "Store",
     "Stream",
     "StreamStalled",
     "StreamTransport",
     "Transport",
+    "Value",
+    "ValueReceived",
+    "WatchClosed",
+    "WatchEnded",
+    "WatchReceived",
+    "WatchState",
 ]

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `latest` without asyncio: `rulfo.Store` holds one value for each key, with a version.
+  `PeerState.watch` asks the other side for a key, and `PeerState(store=...)` with `send_due`
+  answers. `Config.max_watches`, `Config.max_watched` and `Config.max_value` are the limits.
+  `Peer` and `Server` do not have `latest` yet.
+
 ## [0.1.21] - 2026-11-28
 
 ### Added

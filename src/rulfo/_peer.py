@@ -32,6 +32,10 @@ from rulfo._types import (
     RulfoError,
     Silent,
     StreamStalled,
+    ValueReceived,
+    WatchClosed,
+    WatchEnded,
+    WatchReceived,
 )
 
 _log = logging.getLogger("rulfo")
@@ -683,7 +687,7 @@ class Peer:
             self._after()
             self._notify()
 
-    def _dispatch(self, events: list[Event]) -> None:
+    def _dispatch(self, events: list[Event]) -> None:  # noqa: C901
         for event in events:
             match event:
                 case Ready():
@@ -704,6 +708,10 @@ class Peer:
                     self._notify()
                 case RequestReceived():
                     self._start(event)
+                case ValueReceived() | WatchEnded() | WatchReceived() | WatchClosed():
+                    # ``latest`` is not in ``Peer`` yet. It opens no watch and has no store,
+                    # so the state gives none of these: nothing to do, and nothing to undo.
+                    pass
 
     def _start(self, event: RequestReceived) -> None:
         handler = self._handlers.get(event.key)

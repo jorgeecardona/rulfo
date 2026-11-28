@@ -57,7 +57,16 @@ Every public name of `rulfo`, from the docstrings. Start with `Peer` for one rem
 `PeerState` is the logic of `Peer` without I/O and without a clock. `receive` and `poll`
 return the events below.
 
+`PeerState` also has [`latest`](operations.md#latest), which `Peer` and `Server` do not have yet:
+a watcher calls `watch`, and a holder passes a `Store` and calls `send_due`.
+
 ::: rulfo.PeerState
+
+::: rulfo.Store
+
+::: rulfo.Value
+
+::: rulfo.WatchState
 
 ::: rulfo.Ready
 
@@ -68,3 +77,11 @@ return the events below.
 ::: rulfo.Ended
 
 ::: rulfo.RequestReceived
+
+::: rulfo.ValueReceived
+
+::: rulfo.WatchEnded
+
+::: rulfo.WatchReceived
+
+::: rulfo.WatchClosed

@@ -211,8 +211,8 @@ tests in `core/` and `tests/test_link_check.py` cover parts of these.
 ## latest
 
 The model is `models/latest.py`. It checks the [rules of `latest`](operations.md#latest).
-`latest` is designed and modelled. It is not built: there is no code in `src/rulfo/` or `core/`
-for it, and no test replays this model on code yet.
+The C core, `PeerState` and `Store` are built on these rules, and a test replays the model on
+them. `Peer` and `Server` do not have `latest` yet.
 
 ### Run it
 
@@ -286,25 +286,54 @@ The tests also show that these states can happen:
 
 With a holder that has no values bit, no state has a WATCH on the way or a live watch.
 
-### The replay, a later step
+### The replay
 
-The actions are named after the calls that a replay on the C core will make. This is the plan,
-and no test does it yet.
+`tests/test_latest_conformance.py` takes 1500 random runs of the model for each of 4 settings, and
+makes the same calls on one `Store` and, for each watcher, two `PeerState`: the watcher, and the
+object that the holder has for that party. All holder objects share the store, as the parties of
+a `Server` do.
 
 | Action | Call |
 |---|---|
-| `put`, `remove` | the store of the program. The core has no store. |
-| `watch_again_N` | watcher: `rf_watch`, also for the first WATCH, which the model starts with |
-| `holder_reads_N` | holder: `rf_input` with one WATCH or UNWATCH frame |
-| `pump_N` | holder: read the store, then `rf_value` |
-| `refuse_N` | holder: `rf_watch_refuse` |
-| `deliver_N` | watcher: `rf_input` with one frame |
-| `close_0` | watcher: `rf_unwatch` |
-| `drop_N`, `restart` | `rf_disconnected` and `rf_connected` on both sides. A restart also makes a new holder. |
-| `stall_0`, `resume_0`, `send_other_N` | the test holds the bytes back, or adds a PING |
+| `put`, `remove` | `Store.put`, `Store.remove`. The store tells each `PeerState` that keeps a watch of the key, which marks it. |
+| `watch_again_N` | the watcher wrote the WATCH when the handshake ended. The test puts it on the wire now. |
+| `holder_reads_N` | holder: `PeerState.receive` with one WATCH or UNWATCH frame |
+| `pump_N` | holder: `PeerState.send_due`, which reads the store and calls `rf_value` |
+| `refuse_N` | holder: `PeerState.refuse_watch` |
+| `deliver_N` | watcher: `PeerState.receive` with one frame |
+| `close_0` | watcher: `PeerState.unwatch` |
+| `drop_N` | `disconnected` and `connected` on both sides, then the prefaces and the CLOCKs |
+| `restart` | a new `Store` and a new holder `PeerState` for each party, then as `drop_N` |
+| `stall_0`, `resume_0` | nothing: the test gives the watcher a frame only in `deliver_N` |
+| `send_other_N` | the test puts a REPLY to an unknown request on the wire |
 
-The room is a number that the test keeps: the core gives its bytes at once and does not know how
-many wait.
+After every action the model and the code agree on the version of the store, on whether the
+holder keeps the watch and has a mark for it, on the kind, version and flags of each frame on the
+way, and on the watcher: its value, the live mark, and whether the watch is open, closed or
+refused.
+
+The room is a number of the model: `PeerState` gives its bytes at once and does not know how many
+wait. `Peer` will call `send_due` only when its send buffer is below the limit.
+
+Where the code differs from the model, by design:
+
+- The model sends the WATCH of a new connection in a step of its own. `PeerState` writes it when
+  the handshake ends, and the test holds the bytes back until that step. So the test finishes
+  the handshake also for a watcher that does not read.
+- A watch that the program closes between those two steps gives a WATCH and an UNWATCH in the
+  code, and no frame in the model. The test gives both to the holder in the same step. The
+  holder then keeps no watch and has sent nothing, as in the model.
+- After a refusal the model's watcher keeps its last value. `PeerState` keeps nothing of a watch
+  that is over. The program has the value from its last `ValueReceived` event.
+- `PeerState.send_due` is the order `at_once` of the model: it reads, sends and removes the mark
+  in one call. The order `mark_first` is not replayed.
+- The store of the model has one key. A key with no value has the highest version of the store,
+  which is the version of the model's key.
+
+It does not replay the actions of the broken variants, bytes cut inside a frame, more than one
+key, or more than one watch on a connection. `tests/test_peer_state_latest.py` and
+`tests/test_store.py` cover the last three, the limits, a side that is holder and watcher, and a
+peer without the values bit.
 
 ### What it does not prove
 
@@ -329,4 +358,5 @@ many wait.
 - Real times, the link check and requests. A connection that the link check closes is a
   connection that ends.
 - More than 4 changes, 2 ended connections, one restart or one refusal.
-- The bytes, and any code. Nothing is built.
+- The bytes, and the C and Python code beyond the runs in [The replay](#the-replay). `Peer` and
+  `Server` are not built.

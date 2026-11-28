@@ -1,0 +1,186 @@
+"""``Store``: the values of one holder, for ``latest``."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from rulfo._types import Value
+
+_MIB = 1024 * 1024
+_MAX_KEY = 0xFFFF
+_MAX_VERSION = 2**64 - 1
+
+Listener = Callable[[str], None]
+"""Called with the key after each change of it."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Entry:
+    body: bytes
+    version: int
+    size: int  # the bytes counted for the key: its own and those of the body
+
+
+def _key_size(key: str) -> int:
+    size = len(key.encode())  # a str that is not UTF-8 raises a ValueError here
+    if not 0 < size <= _MAX_KEY:
+        msg = f"a key is 1 to {_MAX_KEY} bytes, not {size}"
+        raise ValueError(msg)
+    return size
+
+
+class Store:
+    """The values of one holder: for each key at most one, with a version.
+
+    Every change gets a version that is higher than every version before it, for any key
+    (rule 2 of ``latest`` in the operations page). A removed key keeps nothing: memory is the
+    keys that have a value, and their values.
+
+    ``put`` and ``remove`` never wait. They tell the listeners of the key, and return. A call
+    that raises changes nothing. Use a store from one thread.
+
+    Args:
+        max_keys: Keys that can have a value at one time.
+        max_bytes: Bytes of all keys and values together.
+        max_value: Largest value. Not above the ``max_length`` of a ``PeerState`` that uses
+            the store, and not above the ``Config.max_value`` of a watcher.
+    """
+
+    def __init__(
+        self, *, max_keys: int = 1024, max_bytes: int = 64 * _MIB, max_value: int = _MIB
+    ) -> None:
+        if min(max_keys, max_bytes, max_value) < 0:
+            msg = "a limit of a store cannot be negative"
+            raise ValueError(msg)
+        self._max_keys = max_keys
+        self._max_bytes = max_bytes
+        self._max_value = max_value
+        self._entries: dict[str, _Entry] = {}
+        self._bytes = 0
+        self._top = 0
+        # For each key, its listeners in the order they came. A dict is a set that keeps order.
+        self._listeners: dict[str, dict[Listener, None]] = {}
+
+    @property
+    def max_keys(self) -> int:
+        """Keys that can have a value at one time."""
+        return self._max_keys
+
+    @property
+    def max_bytes(self) -> int:
+        """Bytes of all keys and values together."""
+        return self._max_bytes
+
+    @property
+    def max_value(self) -> int:
+        """Largest value."""
+        return self._max_value
+
+    @property
+    def version(self) -> int:
+        """The highest version this store gave. 0 before the first change."""
+        return self._top
+
+    @property
+    def stored_bytes(self) -> int:
+        """Bytes of the keys that have a value, and of their values."""
+        return self._bytes
+
+    def __len__(self) -> int:
+        """Keys that have a value."""
+        return len(self._entries)
+
+    def get(self, key: str) -> Value:
+        """What the store has for ``key`` now.
+
+        A key with no value gives a ``Value`` whose ``body`` is None and whose version is the
+        highest one the store gave: for a key that was removed, and for one that never had a
+        value (rule 12).
+        """
+        entry = self._entries.get(key)
+        if entry is None:
+            return Value(key, None, self._top)
+        return Value(key, entry.body, entry.version)
+
+    def put(self, key: str, body: bytes, *, version: int | None = None) -> int:
+        """Sets the value of ``key`` and returns its version.
+
+        Args:
+            key: 1 to 65 535 bytes of UTF-8.
+            body: The value. It is copied.
+            version: The version of this change. It must be higher than ``Store.version``,
+                the highest of any key. Without it the store takes the next number.
+
+        Raises:
+            ValueError: A bad key, a value above ``max_value``, a new key above ``max_keys``,
+                more than ``max_bytes`` in all, or a version that is not higher.
+        """
+        key_size = _key_size(key)
+        kept = bytes(memoryview(body))
+        if len(kept) > self.max_value:
+            msg = f"a value of {len(kept)} bytes is above max_value ({self.max_value})"
+            raise ValueError(msg)
+        old = self._entries.get(key)
+        if old is None and len(self._entries) >= self.max_keys:
+            msg = f"the store has max_keys ({self.max_keys}) keys"
+            raise ValueError(msg)
+        size = key_size + len(kept)
+        total = self._bytes - (old.size if old is not None else 0) + size
+        if total > self.max_bytes:
+            msg = f"the store would have {total} bytes, above max_bytes ({self.max_bytes})"
+            raise ValueError(msg)
+        new = self._next(version)
+        self._entries[key] = _Entry(kept, new, size)
+        self._bytes = total
+        self._top = new
+        self._tell(key)
+        return new
+
+    def remove(self, key: str, *, version: int | None = None) -> int:
+        """Removes the value of ``key``. Returns the new version, which watchers get.
+
+        For a key with no value it changes nothing and returns ``Store.version``: no new
+        version, and no watcher is told. A ``version`` passed for it is checked and not used.
+
+        Raises:
+            ValueError: A bad key, or a version that is not higher than ``Store.version``.
+        """
+        _key_size(key)
+        new = self._next(version)
+        old = self._entries.pop(key, None)
+        if old is None:
+            return self._top
+        self._bytes -= old.size
+        self._top = new
+        self._tell(key)
+        return new
+
+    def subscribe(self, key: str, listener: Listener) -> None:
+        """Calls ``listener(key)`` after each change of ``key``, until ``unsubscribe``.
+
+        The store keeps the listener, and what it refers to, until then. The listener must
+        not raise and must not change the store.
+        """
+        self._listeners.setdefault(key, {})[listener] = None
+
+    def unsubscribe(self, key: str, listener: Listener) -> None:
+        """Stops the calls of ``listener`` for ``key``. Does nothing when it is not kept."""
+        listeners = self._listeners.get(key)
+        if listeners is None:
+            return
+        listeners.pop(listener, None)
+        if not listeners:
+            del self._listeners[key]
+
+    def _next(self, version: int | None) -> int:
+        new = self._top + 1 if version is None else version
+        if not self._top < new <= _MAX_VERSION:
+            msg = f"version {new} is not above {self._top}, or is above {_MAX_VERSION}"
+            raise ValueError(msg)
+        return new
+
+    def _tell(self, key: str) -> None:
+        # A copy: a listener can leave while the others are told.
+        for listener in tuple(self._listeners.get(key, ())):
+            listener(key)

@@ -161,8 +161,10 @@ Limits:
 
 ## latest
 
-`latest` is designed and checked in a [model](model.md#latest). It is not built: no release sends
-its frames, and the Python package has no call for it yet.
+`latest` is designed and checked in a [model](model.md#latest). The C core, `PeerState` and
+`Store` have it, and a [test replays the model](model.md#the-replay) on them. `Peer` and `Server`
+do not have it yet: they send none of its frames, and a WATCH that reaches them is a protocol
+error.
 
 A holder has a store: for each key at most one value, with a version. A watcher asks for a key and
 gets the newest value, now and after each change. Each side of a connection can be a holder, a
@@ -239,14 +241,15 @@ Limits:
 
 ## Planned and not planned
 
-`request` and the link check are built. `latest` has rules, frames and a model, and no code.
+`request` and the link check are built. `latest` is built in the C core, in `PeerState` and in
+`Store`, and not yet in `Peer` and `Server`.
 `work` has no frames, rules or model yet. A rule is written and checked in a model before its
 code.
 
 | Need | Covered by | What it states |
 |---|---|---|
 | Request and reply, a query, a batch with an acknowledgement | `request`, built | One of the four outcomes. |
-| The newest value of a key, state pushed to many parties | [`latest`](#latest), designed and modelled, not built | A watcher that stays connected ends with the newest version of each key. On one connection versions never go back. Values in between can be skipped. Memory is one value for each key. |
+| The newest value of a key, state pushed to many parties | [`latest`](#latest), built without `Peer` and `Server` | A watcher that stays connected ends with the newest version of each key. On one connection versions never go back. Values in between can be skipped. Memory is one value for each key. |
 | Learn that the other side is gone | a link check (PING), built | "Gone" is reported only after the connection ended, or stayed silent for longer than a limit. |
 | A task for one of several workers (PUSH/PULL) | `work`, waits for a program that needs it | A task is offered until it is acknowledged, so it can run twice. |
 

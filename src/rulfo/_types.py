@@ -32,6 +32,11 @@ class Config:
         stream_stall: Longest time the ``Peer`` stops reading for a full ``Peer.stream``. A
             program that does not keep up gets ``StreamStalled``. With the link check it is at
             most half of ``silence``.
+        max_watches: Watches this side can have open.
+        max_watched: Watches this side keeps for the other party on one connection. A WATCH
+            above it is refused. Used only with a ``Store``.
+        max_value: Largest value this side accepts for a watch. A larger one is a protocol
+            error: the connection is closed.
     """
 
     max_length: int = 16 * _MIB
@@ -48,6 +53,35 @@ class Config:
     silence: float = 30.0
     stream_queue: int = 16
     stream_stall: float = 5.0
+    max_watches: int = 64
+    max_watched: int = 64
+    max_value: int = _MIB
+
+
+@dataclass(frozen=True, slots=True)
+class Value:
+    """What a store has for one key: a value, or "no value", with a version."""
+
+    key: str
+    """The key."""
+    body: bytes | None
+    """The value. None: the key has no value."""
+    version: int
+    """The version that the store gave. For "no value" of a key that never had one, the
+    highest version the store gave so far."""
+
+
+@dataclass(frozen=True, slots=True)
+class WatchState:
+    """An open watch of this side, as ``PeerState.watch_state`` returns it."""
+
+    key: str
+    """The key that is watched."""
+    value: Value | None
+    """The newest value that arrived. None before the first one."""
+    live: bool
+    """Whether ``value`` arrived on the connection of now. It does not say that the holder
+    has no newer one."""
 
 
 class Outcome(enum.Enum):
@@ -205,4 +239,51 @@ class RequestReceived:
     repeat: bool
 
 
-Event = Ready | Closed | ReplyReceived | Ended | RequestReceived
+@dataclass(frozen=True, slots=True)
+class ValueReceived:
+    """A value of the watch ``id`` of this side.
+
+    It is newer than the one before, or it is the first one of this connection, which can have
+    any version.
+    """
+
+    id: bytes
+    value: Value
+
+
+@dataclass(frozen=True, slots=True)
+class WatchEnded:
+    """The other side refused the watch ``id`` of this side. The watch is over for good.
+
+    Do not send the id again. The program keeps the last value it got, as not live.
+    """
+
+    id: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class WatchReceived:
+    """The other side watches ``key`` with ``id``. The watch is marked as due."""
+
+    id: bytes
+    key: str
+
+
+@dataclass(frozen=True, slots=True)
+class WatchClosed:
+    """The other side ended its watch ``id``. Nothing is kept for it."""
+
+    id: bytes
+
+
+Event = (
+    Ready
+    | Closed
+    | ReplyReceived
+    | Ended
+    | RequestReceived
+    | ValueReceived
+    | WatchEnded
+    | WatchReceived
+    | WatchClosed
+)

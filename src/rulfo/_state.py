@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import heapq
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from rulfo._core import ffi, lib
+from rulfo._store import Store
 from rulfo._types import (
     CallError,
     Closed,
@@ -18,6 +19,12 @@ from rulfo._types import (
     Ready,
     ReplyReceived,
     RequestReceived,
+    Value,
+    ValueReceived,
+    WatchClosed,
+    WatchEnded,
+    WatchReceived,
+    WatchState,
 )
 
 _CData = Any  # what cffi returns has no type
@@ -59,7 +66,7 @@ def _fail(status: int) -> Exception:
 
 def _id(request_id: bytes) -> _CData:
     if len(request_id) != _ID_SIZE:
-        msg = f"a request id is {_ID_SIZE} bytes, not {len(request_id)}"
+        msg = f"an id is {_ID_SIZE} bytes, not {len(request_id)}"
         raise ValueError(msg)
     return ffi.new("rf_id *", {"bytes": request_id})
 
@@ -74,7 +81,8 @@ def _bytes(data: _CData) -> bytes:
     return bytes(ffi.buffer(data.ptr, data.len)) if data.len else b""
 
 
-def _config(config: Config) -> _CData:
+def _config(config: Config, *, holds: bool) -> _CData:
+    """The settings of the core. ``holds``: this side has a store, so it keeps watches."""
     made = ffi.new("rf_config *")
     lib.rf_config_default(made)
     if config.ping < 0 or 0 < config.ping < _TICK:
@@ -89,6 +97,9 @@ def _config(config: Config) -> _CData:
     if min(config.replay_bytes, config.replay_bytes_per_request) < 0:
         msg = "a replay limit cannot be negative"
         raise ValueError(msg)
+    if config.max_value < 0:
+        msg = "max_value cannot be negative"
+        raise ValueError(msg)
     try:
         made.max_length = config.max_length
         made.handshake_ms = round(config.handshake * 1000)
@@ -98,9 +109,9 @@ def _config(config: Config) -> _CData:
         made.max_deadline_ms = round(config.max_deadline * 1000)
         made.ping_ms = round(config.ping * 1000)
         made.silent_ms = round(config.silence * 1000)
-        # ``latest`` is not in the Python package yet: no watches, and no values bit.
-        made.max_watches = 0
-        made.max_watched = 0
+        made.max_watches = config.max_watches
+        # Without a store this side cannot answer a WATCH: its preface has no values bit.
+        made.max_watched = config.max_watched if holds else 0
     except OverflowError as error:
         msg = f"a setting is out of range: {config}"
         raise ValueError(msg) from error
@@ -121,11 +132,36 @@ class PeerState:
 
     It sends open requests again after a reconnect, and sends stored replies again when the other
     side asks, without events.
+
+    ``latest`` (see the operations page). As a watcher: ``watch``, ``unwatch`` and
+    ``watch_state``. An open watch is sent again on each new connection, without an event. As a
+    holder, with a ``store``: the object keeps the watches of the other side and a mark for each
+    one that is due. Call ``send_due`` while ``due`` is not 0 and the transport has room. Without
+    a ``store`` the preface has no values bit, and a WATCH of the other side is a protocol error.
+
+    Args:
+        config: The settings.
+        store: The values this side holds for the other party. Many ``PeerState`` can share one.
+        on_due: Called each time a watch is marked as due: inside ``Store.put`` and
+            ``Store.remove``, and inside ``receive`` for a WATCH. It must not raise.
+
+    Raises:
+        ValueError: A setting out of range, or a ``store`` whose ``max_value`` is above
+            ``Config.max_length``.
     """
 
-    def __init__(self, config: Config | None = None) -> None:
+    def __init__(
+        self,
+        config: Config | None = None,
+        *,
+        store: Store | None = None,
+        on_due: Callable[[], None] | None = None,
+    ) -> None:
         self.config = config or Config()
-        settings = _config(self.config)
+        if store is not None and store.max_value > self.config.max_length:
+            msg = f"max_value of the store ({store.max_value}) is above max_length"
+            raise ValueError(msg)
+        settings = _config(self.config, holds=store is not None)
         size = lib.rf_peer_size(settings)
         if size == 0:
             msg = f"a setting is out of range: {self.config}"
@@ -148,6 +184,14 @@ class PeerState:
         self._taken: dict[bytes, _Taken] = {}
         self._stored = 0
         self._free_at: list[tuple[int, bytes]] = []  # a heap of (deadline, id) with stored replies
+        self._values = store
+        self._on_due = on_due
+        self._watches: dict[bytes, WatchState] = {}  # the open watches of this side
+        # What this side keeps for the other party, for one connection: the key of each watch,
+        # the watches of each key, and the marks in the order they were made.
+        self._watched: dict[bytes, str] = {}
+        self._by_key: dict[str, dict[bytes, None]] = {}
+        self._due: dict[bytes, None] = {}
 
     @property
     def ready(self) -> bool:
@@ -167,8 +211,23 @@ class PeerState:
 
     @property
     def idle(self) -> bool:
-        """No open request and no kept id: the object can be dropped without running one twice."""
-        return not self._open and not self._taken
+        """No open request, kept id or open watch: dropping the object loses nothing."""
+        return not self._open and not self._taken and not self._watches
+
+    @property
+    def open_watches(self) -> int:
+        """Watches of this side that are open."""
+        return len(self._watches)
+
+    @property
+    def watched(self) -> int:
+        """Watches of the other side that this side keeps, on this connection."""
+        return len(self._watched)
+
+    @property
+    def due(self) -> int:
+        """Kept watches that are marked as due: ``send_due`` has something to do."""
+        return len(self._due)
 
     @property
     def unsent(self) -> int:
@@ -194,7 +253,11 @@ class PeerState:
         self._flush()
 
     def disconnected(self) -> None:
-        """Ends the connection. Requests, ids and stored replies are kept."""
+        """Ends the connection. Requests, ids, stored replies and the watches of this side stay.
+
+        The values of those watches are marked as not live. The watches of the other side are
+        forgotten.
+        """
         lib.rf_disconnected(self._peer)
         self._reset()
 
@@ -360,10 +423,160 @@ class PeerState:
             raise _fail(status)
         self._drop_taken(request_id)
 
+    def watch(self, watch_id: bytes, key: str) -> None:
+        """Starts a watch of ``key``. Its values come later as ``ValueReceived``.
+
+        Without a connection, and with another side that holds no values, the watch is
+        recorded and nothing is sent: it is sent on a connection to a side that holds values.
+
+        Args:
+            watch_id: 16 bytes that no other watch uses or used. Take a new id for each watch,
+                also for a key that was watched before (rule 3).
+            key: 1 to 65 535 bytes of UTF-8.
+
+        Raises:
+            ValueError: A key that the wire format refuses.
+            CallError: The id is open, or ``Config.max_watches`` watches are open.
+        """
+        if watch_id in self._watches:
+            raise CallError(_STATUS[lib.RF_ERR_STATE])
+        status = self._send_watch(watch_id, key.encode())
+        if status not in (lib.RF_OK, lib.RF_OFFLINE):
+            raise _fail(status)
+        self._watches[watch_id] = WatchState(key, None, live=False)
+
+    def unwatch(self, watch_id: bytes) -> None:
+        """Ends a watch of this side. No ``ValueReceived`` is given for it after this call.
+
+        The other side is told only when it got the watch on this connection (rule 14). Does
+        nothing when the watch is not open. Do not use the id again.
+        """
+        ident = _id(watch_id)
+        status = self._write(lambda header: lib.rf_unwatch(self._peer, ident[0], header))
+        if status not in (lib.RF_OK, lib.RF_OFFLINE, lib.RF_ERR_UNKNOWN_ID):
+            raise _fail(status)
+        self._watches.pop(watch_id, None)
+
+    def watch_state(self, watch_id: bytes) -> WatchState | None:
+        """The key, the newest value and the live mark of an open watch of this side.
+
+        None when the watch is not open: after ``unwatch`` and after ``WatchEnded``.
+        """
+        return self._watches.get(watch_id)
+
+    def send_due(self) -> bool:
+        """Serves one due watch: the one whose mark is the oldest. False when none is due.
+
+        It removes the mark, reads the store and queues the VALUE in this one call (rule 6).
+        For a watch that already got this version it queues nothing (rule 8). Call it only when
+        the transport has room (rule 7): this object does not know how many bytes the transport
+        holds.
+        """
+        if self._values is None or not self._due:
+            return False
+        watch_id = next(iter(self._due))
+        del self._due[watch_id]
+        value = self._values.get(self._watched[watch_id])
+        body = b"" if value.body is None else value.body
+        flags = lib.RF_VALUE_NONE if value.body is None else 0
+        ident = _id(watch_id)
+        status = self._write(
+            lambda header: lib.rf_value(
+                self._peer, ident[0], value.version, len(body), flags, header
+            ),
+            body,
+        )
+        # RF_ERR_STATE: no higher version than the last one sent. The mark is gone, as it must.
+        if status not in (lib.RF_OK, lib.RF_ERR_STATE):
+            raise _fail(status)
+        return True
+
+    def refuse_watch(self, watch_id: bytes) -> None:
+        """Ends a watch of the other side, at any time (rule 13). Its mark is removed.
+
+        The other side gets ``WatchEnded`` and does not send the watch again. Does nothing when
+        the watch is not kept.
+        """
+        if watch_id not in self._watched:
+            return
+        ident = _id(watch_id)
+        status = self._write(lambda header: lib.rf_watch_refuse(self._peer, ident[0], header))
+        if status != lib.RF_OK:
+            raise _fail(status)
+        self._forget(watch_id)
+
     def _reset(self) -> None:
         self._ready = False
         self._in.clear()
         self._out.clear()
+        self._link_ended()
+
+    def _link_ended(self) -> None:
+        """Rule 11: the values are not live. Rule 4: nothing is kept of the other side's watches."""
+        for watch_id, state in self._watches.items():
+            if state.live:
+                self._watches[watch_id] = replace(state, live=False)
+        if self._values is not None:
+            for key in self._by_key:
+                self._values.unsubscribe(key, self._changed)
+        self._watched.clear()
+        self._by_key.clear()
+        self._due.clear()
+
+    def _closed(self, status: int, events: list[Event]) -> None:
+        """The connection is over for the core. The caller still calls ``disconnected``."""
+        self._ready = False
+        self._out.clear()
+        self._link_ended()
+        events.append(Closed(_STATUS[status]))
+
+    def _keep(self, watch_id: bytes, key: str) -> None:
+        """Keeps a watch of the other side and marks it as due (rule 5)."""
+        self._watched[watch_id] = key
+        self._due[watch_id] = None
+        ids = self._by_key.get(key)
+        if ids is None:
+            ids = self._by_key[key] = {}
+            if self._values is not None:  # always: the core gives a WATCH only with a store
+                self._values.subscribe(key, self._changed)
+        ids[watch_id] = None
+        if self._on_due is not None:
+            self._on_due()
+
+    def _forget(self, watch_id: bytes) -> None:
+        """Drops a watch of the other side, with its mark."""
+        key = self._watched.pop(watch_id, None)
+        if key is None:
+            return
+        self._due.pop(watch_id, None)
+        ids = self._by_key[key]
+        del ids[watch_id]
+        if not ids and self._values is not None:
+            del self._by_key[key]
+            self._values.unsubscribe(key, self._changed)
+
+    def _changed(self, key: str) -> None:
+        """The store changed ``key``: rule 6 marks each watch of it. A mark that waits stays."""
+        for watch_id in self._by_key.get(key, ()):
+            self._due[watch_id] = None
+        if self._on_due is not None:
+            self._on_due()
+
+    def _take_value(self, watch_id: bytes, events: list[Event]) -> None:
+        """Keeps the value of the core's event as the newest of its watch."""
+        event = self._event
+        state = self._watches.get(watch_id)
+        if state is None:  # the core gives no value for a watch that is over
+            return
+        if event.body.len > self.config.max_value:
+            # A protocol error that the core does not know: end the connection here.
+            lib.rf_disconnected(self._peer)
+            self._closed(lib.RF_ERR_LENGTH, events)
+            return
+        body = None if event.flags & lib.RF_VALUE_NONE else _bytes(event.body)
+        value = Value(state.key, body, event.number)
+        self._watches[watch_id] = WatchState(state.key, value, live=True)
+        events.append(ValueReceived(watch_id, value))
 
     def _flush(self) -> None:
         """Moves the frames the core made behind the bytes that already wait."""
@@ -400,7 +613,15 @@ class PeerState:
             kept.body,
         )
 
-    def _handle(self, now: int, events: list[Event]) -> None:
+    def _send_watch(self, watch_id: bytes, key: bytes) -> int:
+        ident = _id(watch_id)
+        buffer = ffi.from_buffer("uint8_t[]", key)
+        wire_key = ffi.new("rf_bytes *", {"ptr": buffer, "len": len(key)})
+        return self._write(
+            lambda header: lib.rf_watch(self._peer, ident[0], wire_key[0], header), key
+        )
+
+    def _handle(self, now: int, events: list[Event]) -> None:  # noqa: C901, PLR0912
         """Acts on the event of the core: gives it to the caller, or answers it here."""
         event = self._event
         kind = event.kind
@@ -411,9 +632,7 @@ class PeerState:
             self._ready = True
             events.append(Ready())
         elif kind == lib.RF_EV_CLOSE:
-            self._ready = False
-            self._out.clear()
-            events.append(Closed(_STATUS[event.status]))
+            self._closed(event.status, events)
         elif kind == lib.RF_EV_REPLY:
             error = bool(event.flags & lib.RF_REPLY_ERROR)
             events.append(ReplyReceived(request_id, event.number, _bytes(event.body), error))
@@ -437,8 +656,27 @@ class PeerState:
             )
         elif kind == lib.RF_EV_REPEAT:
             self._send_again(request_id)
-        else:
-            self._drop_taken(request_id)  # RF_EV_FORGOT
+        elif kind == lib.RF_EV_FORGOT:
+            self._drop_taken(request_id)
+        elif kind == lib.RF_EV_WATCH_SEND:
+            status = self._send_watch(request_id, self._watches[request_id].key.encode())
+            if status != lib.RF_OK:
+                raise _fail(status)
+        elif kind == lib.RF_EV_VALUE:
+            self._take_value(request_id, events)
+        elif kind == lib.RF_EV_WATCH_ENDED:
+            self._watches.pop(request_id, None)
+            events.append(WatchEnded(request_id))
+        elif kind == lib.RF_EV_WATCH:
+            key = _bytes(event.key).decode()
+            self._keep(request_id, key)
+            events.append(WatchReceived(request_id, key))
+        elif kind == lib.RF_EV_UNWATCH:
+            self._forget(request_id)
+            events.append(WatchClosed(request_id))
+        else:  # a kind of a newer core: never taken for one of the above
+            msg = f"the core gave an event that this layer does not know: {kind}"
+            raise RuntimeError(msg)
 
     def _take(self, request_id: bytes, deadline: int) -> None:
         storing = self.config.replay_bytes > 0
