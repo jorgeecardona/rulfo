@@ -17,6 +17,8 @@ Every exception of rulfo is a subclass of `rulfo.RulfoError`.
 | `rulfo.NotCompleted` | `Result.one()` | The outcome is not `completed`. | Read `error.result.outcome`. |
 | `rulfo.RemoteError` | `Result.one()` | The reply is an error reply: the handler on the other side raised an exception. | The message is the type and the text of that exception. |
 | `ValueError` | `Result.one()` | The request completed with no reply, or with more than one. | Read `result.replies`. |
+| `rulfo.StreamStalled` | the loop over a `Stream` | The queue was full and the program took no reply for `stream_stall`. The request was dropped. | Take replies faster, or do slow work outside the loop. Send it as a new request only if it may run twice. |
+| `RuntimeError` | the loop over a `Stream` | The `async with` block of the stream has ended. | Read the replies inside the block. |
 | `rulfo.CallError` | `request_copy` | The call is not valid now. | Read `error.status`. `RF_ERR_STATE`: this `Peer` already waits for this id. |
 | `ValueError` | `request`, `request_copy` | An empty key, a timeout that is not above 0, a key plus body above `max_length`, an id that is not 16 bytes. | Fix the call. |
 | `TypeError` | `request`, `request_copy`, `Request.reply` | The body is a `str`. | Pass bytes: `text.encode()`. |

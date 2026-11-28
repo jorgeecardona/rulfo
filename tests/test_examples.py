@@ -158,6 +158,10 @@ def test_the_outcomes_example_prints_what_the_page_shows() -> None:
     assert "ValueError: cannot read b'x'" in program.errors
 
 
+def test_the_stream_example_prints_what_the_page_shows() -> None:
+    assert _example("stream.py").output() == _shown("python.md", "The stream example prints")
+
+
 def test_the_takeover_example_prints_what_the_page_shows() -> None:
     assert _example("takeover.py").output() == _shown("python.md", "The whole example prints")
 

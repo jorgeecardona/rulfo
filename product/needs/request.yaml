@@ -104,3 +104,13 @@ needs:
       - "test:tests/test_link_check.py::test_a_connection_that_goes_silent_raises_silent_on_both_sides"
       - "test:tests/test_link_check.py::test_a_silent_party_leaves_the_server"
       - "test:tests/test_link_check_conformance.py::test_peer_state_replays_the_link_check_model"
+
+  - id: RF-11
+    text: >
+      When a request has many replies, the developer can read them one at a time as they arrive,
+      with a limit on the memory they take.
+    sources:
+      - {kind: secondary, date: 2026-11-27, locator: "docs/issues/27-11-2026-peer-keeps-all-replies-in-memory.md"}
+    proofs:
+      - "test:tests/test_stream.py::test_every_reply_arrives_in_order_and_few_wait"
+      - "test:tests/test_stream.py::test_a_program_that_stops_taking_gets_stalled_and_the_peer_goes_on"

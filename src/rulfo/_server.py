@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+import contextlib
+from collections.abc import AsyncGenerator, Callable, Mapping
 from dataclasses import dataclass
 
-from rulfo._peer import Handler, Peer, check_request, timeout_ms
+from rulfo._peer import Handler, Peer, Stream, check_request, ended_stream, timeout_ms
 from rulfo._transport import Transport
 from rulfo._types import Config, Outcome, PeerClosed, Result
 
@@ -103,6 +104,34 @@ class Server:
             timeout_ms(timeout)
             return Result(Outcome.UNROUTABLE, ())
         return await party.peer.request(key, body, timeout=timeout)
+
+    @contextlib.asynccontextmanager
+    async def stream(
+        self,
+        name: str,
+        key: str,
+        body: bytes = b"",
+        *,
+        timeout: float,  # noqa: ASYNC109 -- the deadline that goes on the wire
+    ) -> AsyncGenerator[Stream]:
+        """Sends a request to ``name`` and gives its replies as they arrive. See ``Peer.stream``.
+
+        The outcome is ``unroutable`` when ``name`` has no connection.
+
+        Raises:
+            ValueError: As ``request``.
+            PeerClosed: ``aclose`` was called.
+        """
+        if self._closed:
+            raise PeerClosed
+        party = self._parties.get(name)
+        if party is None:
+            check_request(key, body, self.config.max_length)
+            timeout_ms(timeout)
+            yield ended_stream(Outcome.UNROUTABLE)
+            return
+        async with party.peer.stream(key, body, timeout=timeout) as replies:
+            yield replies
 
     async def request_copy(  # noqa: PLR0913
         self,

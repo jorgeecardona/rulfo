@@ -147,7 +147,8 @@ schema, or a language other than Python. rulfo has none of them.
 
 - Four outcomes: `completed`, `busy`, `expired`, `unroutable`. Two of them say it did not run.
 - A deadline on every request, also when the clocks of the two processes differ.
-- Zero, one or many replies, in order.
+- Zero, one or many replies, in order. `Peer.stream` gives them one at a time, with a limited
+  queue.
 - A request stays open across a reconnect. Replies lost in the reconnect are sent again, up to
   a memory limit.
 - Limits with a stated result: a replier at `max_running` refuses with `busy`.

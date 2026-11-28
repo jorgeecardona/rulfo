@@ -27,6 +27,10 @@ class Config:
         ping: A PING is sent this often. 0 turns the link check off.
         silence: A connection on which nothing arrives for longer is closed. The limit is 3
             times the other side's ``ping`` when that is longer. Not used when ``ping`` is 0.
+        stream_queue: Replies of one ``Peer.stream`` that wait for the program, before the
+            ``Peer`` stops reading.
+        stream_stall: Longest time a full ``Peer.stream`` waits for the program to take a
+            reply. With the link check it is at most half of ``silence``.
     """
 
     max_length: int = 16 * _MIB
@@ -41,6 +45,8 @@ class Config:
     send_buffer: int = _MIB
     ping: float = 10.0
     silence: float = 30.0
+    stream_queue: int = 16
+    stream_stall: float = 5.0
 
 
 class Outcome(enum.Enum):
@@ -138,6 +144,10 @@ class Silent(ProtocolError):  # noqa: N818
     The network drops the bytes, the other process died, or it did not run for that long:
     rulfo cannot tell which. Open requests stay open until their deadline.
     """
+
+
+class StreamStalled(RulfoError):  # noqa: N818
+    """The program took no reply of a full ``Peer.stream`` in time. The request was dropped."""
 
 
 class CallError(RulfoError):

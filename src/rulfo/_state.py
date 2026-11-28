@@ -83,6 +83,9 @@ def _config(config: Config) -> _CData:
     if config.ping > 0 and config.silence < _TICK:
         msg = "silence is at least 0.001 seconds when ping is set"
         raise ValueError(msg)
+    if config.stream_queue < 1 or not config.stream_stall > 0:
+        msg = "stream_queue is 1 or more and stream_stall is above 0"
+        raise ValueError(msg)
     if min(config.replay_bytes, config.replay_bytes_per_request) < 0:
         msg = "a replay limit cannot be negative"
         raise ValueError(msg)

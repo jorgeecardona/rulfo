@@ -14,6 +14,8 @@ Every public name of `rulfo`, from the docstrings. Start with `Peer` for one rem
 
 ::: rulfo.Result
 
+::: rulfo.Stream
+
 ::: rulfo.Reply
 
 ::: rulfo.Outcome
@@ -39,6 +41,8 @@ Every public name of `rulfo`, from the docstrings. Start with `Peer` for one rem
 ::: rulfo.Silent
 
 ::: rulfo.Overloaded
+
+::: rulfo.StreamStalled
 
 ::: rulfo.NotCompleted
 

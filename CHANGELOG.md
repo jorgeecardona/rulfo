@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.20] - 2026-11-28
+
+### Added
+
+- `Peer.stream` and `Server.stream`: the replies of a request one at a time, as they arrive, with a
+  limited queue (`Config.stream_queue`, `Config.stream_stall`). A program that stops taking
+  replies gets `rulfo.StreamStalled`.
+
 ## [0.1.19] - 2026-11-28
 
 ### Added

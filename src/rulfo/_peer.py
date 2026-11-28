@@ -8,7 +8,8 @@ import logging
 import os
 import sys
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections import deque
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 
 from rulfo._state import PeerState
@@ -30,6 +31,7 @@ from rulfo._types import (
     Result,
     RulfoError,
     Silent,
+    StreamStalled,
 )
 
 _log = logging.getLogger("rulfo")
@@ -90,12 +92,67 @@ class _Run:
     done: bool = False
 
 
-@dataclass
+@dataclass(eq=False)
 class _Pending:
-    """A call of ``request`` that waits for its outcome."""
+    """A request that waits for its outcome: of a call of ``request``, or of a ``Stream``."""
 
     future: asyncio.Future[Result]
-    replies: list[Reply] = field(default_factory=list[Reply])
+    replies: deque[Reply] = field(default_factory=deque[Reply])
+    stream: bool = False
+    arrived: asyncio.Event = field(default_factory=asyncio.Event)  # a Stream looks again
+    taken: int = 0  # replies that the Stream gave to the program
+    stalled: bool = False
+    left: bool = False  # the block of the Stream ended
+
+
+class Stream:
+    """The replies of one request, one at a time as they arrive. Made by ``Peer.stream``.
+
+    Iterate over it with ``async for``. The loop ends when the request has its outcome and
+    every reply was given. Iterating raises ``StreamStalled`` when the program took no reply
+    for too long while the queue was full, and ``PeerClosed`` after ``aclose``.
+    """
+
+    def __init__(self, pending: _Pending, taken: Callable[[], None]) -> None:
+        self._pending = pending
+        self._taken = taken
+
+    @property
+    def outcome(self) -> Outcome | None:
+        """How the request ended. None while it is open, and for a request that was dropped."""
+        future = self._pending.future
+        if not future.done() or future.exception() is not None:
+            return None
+        return future.result().outcome
+
+    def __aiter__(self) -> Stream:
+        return self
+
+    async def __anext__(self) -> Reply:
+        pending = self._pending
+        while True:
+            if pending.stalled:
+                msg = "the replies were not taken in time: the request was dropped"
+                raise StreamStalled(msg)
+            if pending.left:
+                msg = "the block of this stream has ended"
+                raise RuntimeError(msg)
+            if pending.replies:
+                pending.taken += 1
+                self._taken()
+                return pending.replies.popleft()
+            if pending.future.done():
+                pending.future.result()  # raises PeerClosed
+                raise StopAsyncIteration
+            pending.arrived.clear()
+            await pending.arrived.wait()
+
+
+def ended_stream(outcome: Outcome) -> Stream:
+    """A ``Stream`` of a request that was not sent."""
+    pending = _Pending(asyncio.get_running_loop().create_future(), stream=True)
+    pending.future.set_result(Result(outcome, ()))
+    return Stream(pending, lambda: None)
 
 
 class Request:
@@ -292,7 +349,8 @@ class Peer:
         Args:
             key: Which handler runs it.
             body: The bytes for the handler.
-            timeout: Seconds until the request expires. All replies are kept in memory.
+            timeout: Seconds until the request expires. All replies are kept in memory: for
+                many replies, use ``stream``.
 
         Raises:
             ValueError: An empty key, or a key and body above the largest length.
@@ -348,43 +406,116 @@ class Peer:
             raise ValueError(msg)
         return await self._call(request_id, key, body, deadline_ms, sent_before=sent_before)
 
+    @contextlib.asynccontextmanager
+    async def stream(
+        self,
+        key: str,
+        body: bytes = b"",
+        *,
+        timeout: float,  # noqa: ASYNC109 -- the deadline that goes on the wire
+    ) -> AsyncGenerator[Stream]:
+        """Sends a request, and gives its replies one at a time as they arrive.
+
+        Use it for many replies, or to act on a reply before the request ends. Entering the
+        block sends the request; the ``Stream`` has the outcome after the loop. Leaving the
+        block earlier drops the request: the other side is not told, and may run it to its end.
+
+        At most ``Config.stream_queue`` replies wait, plus those of one read from the
+        transport. While a queue is full, this ``Peer`` reads nothing, so every other request
+        of it waits too. A program that takes no reply for ``Config.stream_stall`` seconds (at
+        most half of ``silence`` with the link check) gets ``StreamStalled``. Do not wait inside
+        the loop for another request of this ``Peer`` while the queue can be full.
+
+        Args:
+            key: Which handler runs it.
+            body: The bytes for the handler.
+            timeout: Seconds until the request expires.
+
+        Raises:
+            ValueError: An empty key, or a key and body above the largest length.
+            PeerClosed: ``aclose`` was called.
+        """
+        check_request(key, body, self.config.max_length)
+        deadline = self._clock() + timeout_ms(timeout)
+        request_id = os.urandom(_ID_SIZE)
+        pending = _Pending(asyncio.get_running_loop().create_future(), stream=True)
+        pending.future.add_done_callback(lambda _: pending.arrived.set())
+        self._calls += 1
+        try:
+            outcome = await self._send(request_id, key, body, deadline, pending, sent_before=False)
+            if outcome is not None:
+                pending.future.set_result(Result(outcome, ()))
+            try:
+                yield Stream(pending, self._notify)
+            finally:
+                pending.left = True
+                self._leave(request_id, pending)
+        finally:
+            self._calls -= 1
+
     async def _call(
         self, request_id: bytes, key: str, body: bytes, deadline: int, *, sent_before: bool
     ) -> Result:
         """Waits until the request can be sent, sends it and waits for its outcome."""
         self._calls += 1
         try:
-            while True:
-                if self._closed:
-                    raise PeerClosed
-                now = self._clock()
-                if now >= deadline:
-                    return Result(Outcome.EXPIRED, ())
-                if self._link is None and not sent_before:
-                    return Result(Outcome.UNROUTABLE, ())
-                if (
-                    self._link is not None
-                    and self._state.ready
-                    and self._state.open_requests < self.config.max_requests
-                    and self._buffered() <= self.config.send_buffer
-                ):
-                    break
-                with contextlib.suppress(TimeoutError):
-                    async with asyncio.timeout(min(deadline - now, _LONGEST_WAIT_MS) / 1000):
-                        await self._changed.wait()
-            self._state.request(request_id, key, body, deadline, now, sent_before=sent_before)
             pending = _Pending(asyncio.get_running_loop().create_future())
-            self._pending[request_id] = pending
-            self._after()
+            outcome = await self._send(
+                request_id, key, body, deadline, pending, sent_before=sent_before
+            )
+            if outcome is not None:
+                return Result(outcome, ())
             try:
                 return await pending.future
             finally:
-                if self._pending.pop(request_id, None) is not None:  # cancelled
-                    self._state.abandon(request_id)
-                    self._after()
-                    self._notify()
+                self._leave(request_id, pending)  # does something when this call was cancelled
         finally:
             self._calls -= 1
+
+    async def _send(  # noqa: PLR0913
+        self,
+        request_id: bytes,
+        key: str,
+        body: bytes,
+        deadline: int,
+        pending: _Pending,
+        *,
+        sent_before: bool,
+    ) -> Outcome | None:
+        """Sends the request when it can be sent. Returns the outcome of one that was not."""
+        while True:
+            if self._closed:
+                raise PeerClosed
+            now = self._clock()
+            if now >= deadline:
+                return Outcome.EXPIRED
+            if self._link is None and not sent_before:
+                return Outcome.UNROUTABLE
+            if (
+                self._link is not None
+                and self._state.ready
+                and self._state.open_requests < self.config.max_requests
+                and self._buffered() <= self.config.send_buffer
+            ):
+                break
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(min(deadline - now, _LONGEST_WAIT_MS) / 1000):
+                    await self._changed.wait()
+        self._state.request(request_id, key, body, deadline, now, sent_before=sent_before)
+        self._pending[request_id] = pending
+        self._after()
+        return None
+
+    def _leave(self, request_id: bytes, pending: _Pending) -> None:
+        """Stops the wait for a request. Does nothing for one that has its outcome."""
+        if self._pending.get(request_id) is pending:
+            del self._pending[request_id]
+            self._state.abandon(request_id)
+            self._after()
+            self._notify()
+        elif pending.future.done() and not pending.future.cancelled():
+            pending.future.exception()  # seen: asyncio does not report it
+        pending.arrived.set()
 
     async def aclose(self) -> None:
         """Closes the connection, fails the open requests and cancels the handlers.
@@ -483,7 +614,37 @@ class Peer:
                 return
             self._dispatch(self._state.receive(data, self._clock()))
             self._after()
+            await self._make_room()
             await asyncio.sleep(0)  # a transport with data ready must not stop the other tasks
+
+    def _full(self) -> list[tuple[bytes, _Pending]]:
+        """The open streams that have no room for more replies."""
+        limit = self.config.stream_queue
+        return [(i, p) for i, p in self._pending.items() if p.stream and len(p.replies) >= limit]
+
+    async def _make_room(self) -> None:
+        """Waits, before the next read, while the queue of a stream is full.
+
+        One wait is at most the stall time, so that the link check still hears the other side.
+        A stream of which no reply was taken in that time is dropped.
+        """
+        full = self._full()
+        if not full:
+            return
+        before = {request_id: pending.taken for request_id, pending in full}
+        stall = self.config.stream_stall
+        if self.config.ping > 0:
+            stall = min(stall, self.config.silence / 2)
+        try:
+            async with asyncio.timeout(stall):
+                while self._full():
+                    await self._changed.wait()
+        except TimeoutError:
+            for request_id, pending in self._full():
+                if pending.taken == before[request_id]:
+                    pending.stalled = True
+                    pending.replies.clear()
+                    self._leave(request_id, pending)
 
     async def _write(self, link: _Link) -> None:
         while True:
@@ -524,6 +685,7 @@ class Peer:
                 case ReplyReceived(request_id, number, body, error):
                     if pending := self._pending.get(request_id):
                         pending.replies.append(Reply(number, body, error))
+                        pending.arrived.set()
                 case Ended(request_id, outcome):
                     pending = self._pending.pop(request_id, None)
                     if pending is not None and not pending.future.done():
