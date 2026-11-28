@@ -53,7 +53,9 @@ class Run:
         self.outcome: str | None = None
         self.late = 0
         self.seen = seen
-        config = Config(keep=KEEP / 1000, max_ids=4, replay_bytes=1024 if replay else 0, ping=0)
+        # The link check is off: the request model has no PING.
+        replay_bytes = 1024 if replay else 0
+        config = Config(keep=KEEP / 1000, max_ids=4, replay_bytes=replay_bytes, ping=0)
         self.pairs = [Pair(PeerState(config), PeerState(config)) for _ in range(repliers)]
         for pair in self.pairs:
             assert self._join(pair) == []

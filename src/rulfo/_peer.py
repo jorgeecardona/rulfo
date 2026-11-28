@@ -11,7 +11,6 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 
-from rulfo._core import lib
 from rulfo._state import PeerState
 from rulfo._transport import Transport
 from rulfo._types import (
@@ -205,10 +204,12 @@ class Peer:
 
     @property
     def checked(self) -> bool:
-        """Whether both sides announced link-check support and the connection is up."""
-        if self._link is None:
-            return False
-        return bool(lib.rf_capabilities(self._state._peer) & lib.RF_CAP_LINK_CHECK)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        """Whether the current connection is checked for silence.
+
+        False without a connection, before the other side's first bytes arrived, when ``ping``
+        is 0 on one of the two sides, and with rulfo 0.1.14 or earlier on the other side.
+        """
+        return self._link is not None and self._state.checked
 
     async def wait_connected(self) -> None:
         """Returns when a request can be sent. Limit the wait with ``asyncio.timeout``.
@@ -231,6 +232,7 @@ class Peer:
             PeerClosed: ``serve`` was called after ``aclose``. A call that runs when ``aclose``
                 is called returns.
             ProtocolError: The other side broke the wire format, or the handshake took too long.
+            Silent: A ``ProtocolError``: nothing arrived for longer than the silence limit.
             Overloaded: The other side takes too little of what this side sends.
             Exception: What ``transport`` raises.
         """

@@ -111,10 +111,9 @@ What a replier that crashed looks like to the requester: no end arrives, and the
 
 ## link check
 
-A side learns that the other side is silent, and closes the connection. This is designed,
-checked in a [model](model.md#link-check), and built in the Python package via
-`Config.ping` and `Config.silence`. The C default is off (ping_ms = 0); the Python defaults
-are 10 s and 30 s.
+A side learns that the other side is silent, and closes the connection. The rules are checked in
+a [model](model.md#link-check). In the Python package the check is on by default: see
+[Peer](python.md#limits-and-waiting). In the C core it is off until `ping_ms` is set.
 
 Both sides send a PING frame (see [Wire format](wire-format.md#kinds)) from time to time. A side
 that reads nothing for too long reports the other side as silent. That means one of three things,
@@ -151,6 +150,8 @@ Limits:
 - A side that pauses again and again, and never reads in between, adds one step for each pause.
 - A side whose program runs but does not read hears nothing, and closes the connection itself.
 - A network that delays bytes for longer than the limit gives a report.
+- In the Python package, PINGs wait in memory while the transport takes nothing: 32 bytes in each
+  ping time, until the connection ends.
 
 ## Planned and not planned
 

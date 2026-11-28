@@ -24,6 +24,9 @@ class Config:
         replay_bytes_per_request: The same for one request. A request that goes over stores none.
         max_running: Handlers that run at once. Above it a request is refused as busy.
         send_buffer: ``request`` and ``reply`` wait while more bytes than this are not yet sent.
+        ping: A PING is sent this often. 0 turns the link check off.
+        silence: A connection on which nothing arrives for longer is closed. The limit is 3
+            times the other side's ``ping`` when that is longer. Not used when ``ping`` is 0.
     """
 
     max_length: int = 16 * _MIB
@@ -37,9 +40,7 @@ class Config:
     max_running: int = 64
     send_buffer: int = _MIB
     ping: float = 10.0
-    """Send a PING every this many seconds. 0 disables link checking."""
     silence: float = 30.0
-    """Close the connection after this many seconds with no byte arriving. Used when ping > 0."""
 
 
 class Outcome(enum.Enum):
@@ -132,7 +133,11 @@ class ProtocolError(RulfoError):
 
 
 class Silent(ProtocolError):  # noqa: N818
-    """The other side stopped sending for longer than the silence limit."""
+    """Nothing arrived from the other side for longer than the silence limit.
+
+    The network drops the bytes, the other process died, or it did not run for that long:
+    rulfo cannot tell which. Open requests stay open until their deadline.
+    """
 
 
 class CallError(RulfoError):

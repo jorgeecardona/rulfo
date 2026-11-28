@@ -26,7 +26,7 @@ from rulfo._types import (
     Silent,
 )
 
-__version__ = "0.1.17"  # the single source of truth; pyproject reads it via [tool.hatch.version]
+__version__ = "0.1.18"  # the single source of truth; pyproject reads it via [tool.hatch.version]
 
 __all__ = [
     "Busy",

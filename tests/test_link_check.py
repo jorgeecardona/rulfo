@@ -1,190 +1,288 @@
-"""Link check: PINGs detect a silent connection."""
+"""The link check in the Python package: PINGs, and a connection that goes silent.
+
+``test_link_check_conformance.py`` replays the model on ``PeerState``.
+"""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import time
+from collections.abc import AsyncGenerator
+
 import pytest
 
-from links import ID, Link, frames
+from links import HEADER, ID, Link, frames
 from rulfo import (
     Closed,
     Config,
+    Outcome,
+    Peer,
     PeerState,
-    Ready,
+    ProtocolError,
+    Request,
+    Server,
     Silent,
+    Transport,
 )
-from rulfo._core import lib
+from rulfo.testing import memory_pair
+from test_peer_asyncio import Gate, echo, run, until
 
-# Small ping and silence times so tests do not advance clocks far.
-PING_MS = 100
-SILENCE_MS = 400
-CHECKED = Config(ping=PING_MS / 1000, silence=SILENCE_MS / 1000)
+# In milliseconds: a step of 25, and a limit of 400.
+CHECKED = Config(ping=0.1, silence=0.4)
+# For asyncio, in real time.
+QUICK = Config(ping=0.02, silence=0.1)
+PING = 0x05
+# What rulfo 0.1.14 sends first: a preface with capability bit 0 only, then its CLOCK.
+OLD_PREFACE = bytes.fromhex("52554c4601000100")
+OLD_CLOCK = bytes.fromhex("0000000004000000" + "00" * 24)
 
-# Preface bytes for a peer with only RF_CAP_DROPS_REPEATS (no link-check bit).
-OLD_PEER_CAPS = 0x0001
-_OLD_PREFACE = b"RULF\x01\x00" + OLD_PEER_CAPS.to_bytes(2, "little")
+
+def kinds(data: bytes) -> list[int]:
+    return [frame[4] for frame in frames(data) if not frame.startswith(b"RULF")]
 
 
-def _advance_to_silence(state: PeerState, start: int) -> list:
-    """Steps a PeerState forward in steps until it reports Closed."""
+def closed_at(state: PeerState, start: int) -> int | None:
+    """Calls ``poll`` when ``state`` asks for it, and returns when it closed as silent."""
     now = start
-    step = PING_MS  # advance by ping_ms at a time (the step size for rule 6)
-    for _ in range(20):
-        now += step
-        events = state.poll(now)
-        closed = [e for e in events if isinstance(e, Closed)]
-        if closed:
-            return closed
-    return []
+    while now < start + 5000:
+        due = state.next_time()
+        assert due is not None
+        now = max(due, now + 1)
+        if state.poll(now) == [Closed("RF_ERR_SILENT")]:
+            return now
+    return None
 
 
-# --- trap 1: half frame arrives, then nothing: silence is still detected ----
+# --- PeerState ---------------------------------------------------------------
 
 
-def test_half_frame_then_silence_raises_closed() -> None:
-    """A partial frame followed by silence triggers RF_ERR_SILENT."""
+def test_silence_is_noticed_without_a_request() -> None:
     link = Link.with_config(CHECKED)
     link.connect()
-    # Manufacture a half-sent CLOCK frame from the replier (already exchanged).
-    # Silence: drop all further bytes from replier, let requester time out.
-    closed = _advance_to_silence(link.requester, 0)
-    assert closed
-    assert closed[0].status == "RF_ERR_SILENT"
+    at = closed_at(link.requester, 0)
+    assert at is not None
+    assert 400 < at <= 450  # the limit, and at most one step more
 
 
-# --- trap 2: timer fires while there are no open requests -------------------
-
-
-def test_timer_runs_with_no_open_requests() -> None:
-    """next_time() returns a value and poll fires Closed even without open requests."""
+def test_bytes_passed_again_do_not_count_as_heard() -> None:
     link = Link.with_config(CHECKED)
     link.connect()
-    assert link.requester.next_time() is not None
-    closed = _advance_to_silence(link.requester, 0)
-    assert closed
-    assert closed[0].status == "RF_ERR_SILENT"
+    link.requester.request(ID, "op", b"", 100_000, 0)
+    link.replier.receive(link.requester.data_to_send(), 0)
+    link.replier.reply(ID, b"a reply that stops in the middle")
+    assert link.requester.receive(link.replier.data_to_send()[: HEADER + 5], 0) == []
+    for now in range(25, 2000, 25):
+        if link.requester.receive(b"", now) == [Closed("RF_ERR_SILENT")]:
+            assert 400 < now <= 450
+            return
+    pytest.fail("the silent connection was not closed")
 
 
-# --- trap 3: at most one PING in the output at a time (rule 8) --------------
-
-
-def test_at_most_one_ping_queued() -> None:
-    """The output never holds two PING frames at once."""
+def test_a_long_pause_adds_one_step() -> None:
     link = Link.with_config(CHECKED)
     link.connect()
-    # Trigger PINGs by polling without consuming the output.
-    for tick in range(1, 10):
-        link.requester.poll(tick * PING_MS)
-        out = link.requester.data_to_send()
-        pings = [f for f in frames(out) if len(f) >= 5 and f[4] == lib.RF_PING]
-        assert len(pings) <= 1
+    assert link.requester.poll(1_000_000) == []
+    assert closed_at(link.requester, 1_000_000) is not None
 
 
-# --- trap 4: open request is resent after silent close ----------------------
-
-
-def test_open_request_is_resent_after_silent_close() -> None:
-    """An open request stays open after a silent close and is sent again on reconnect."""
+def test_a_side_that_takes_nothing_gets_one_ping_each_ping_time() -> None:
     link = Link.with_config(CHECKED)
     link.connect()
-    link.requester.request(ID, "op", b"body", 100_000, 0)
-    link.requester.data_to_send()  # consume initial send
-
-    closed = _advance_to_silence(link.requester, 0)
-    assert closed
-    assert closed[0].status == "RF_ERR_SILENT"
-
-    # The request is still open: it was not completed or expired.
-    assert link.requester.open_requests == 1
-
-    # After reconnect the request is still open (resent, waiting for reply).
-    link.requester.disconnected()
-    link.replier.disconnected()
-    link.connect()
-    assert link.requester.open_requests == 1
-    assert link.requester.ready
+    for now in range(25, 401, 25):  # nobody takes the bytes in between
+        assert link.requester.poll(now) == []
+    assert kinds(link.requester.data_to_send()) == [PING] * 4
 
 
-# --- trap 5: peer without link-check bit (old peer) -------------------------
-
-
-def test_old_peer_no_ping_no_silent() -> None:
-    """When the other side has no bit 1 our side sends no PINGs and never reports silent."""
+def test_an_old_peer_gets_no_ping_and_is_never_silent() -> None:
     state = PeerState(CHECKED)
-    peer2 = PeerState(Config(ping=0))
-    # Full handshake.
     state.connected(0)
-    peer2.connected(0)
-    state.receive(peer2.data_to_send(), 0)
-    peer2.receive(state.data_to_send(), 0)
-    events = state.receive(peer2.data_to_send(), 0)
-    peer2.receive(state.data_to_send(), 0)
-    assert Ready() in events
-
-    # Advance far past the silence limit: no silent event, because the other side has no bit 1.
-    for tick in range(1, 20):
-        ev = state.poll(tick * SILENCE_MS)
-        assert not any(isinstance(e, Closed) for e in ev)
-
-    # No PING frames in what we send.
-    out = state.data_to_send()
-    pings = [f for f in frames(out) if len(f) >= 5 and f[4] == lib.RF_PING]
-    assert pings == []
+    state.receive(OLD_PREFACE + OLD_CLOCK, 0)
+    assert state.ready
+    assert not state.checked
+    for now in range(25, 5000, 25):
+        assert state.poll(now) == []
+    assert PING not in kinds(state.data_to_send())
 
 
-# --- trap 6: Config(ping=0) omits the capability bit -----------------------
-
-
-def test_ping_zero_preface_has_no_link_check_bit() -> None:
-    """Config(ping=0) produces a preface without capability bit 1."""
-    state = PeerState(Config(ping=0))
-    state.connected(0)
-    out = state.data_to_send()
-    # Preface is the first 8 bytes starting with RULF.
-    assert out[:4] == b"RULF"
-    caps = int.from_bytes(out[6:8], "little")
-    assert caps & lib.RF_CAP_LINK_CHECK == 0
-
-
-# --- trap 7: a large time jump adds at most one step (rule 6) ---------------
-
-
-def test_large_time_jump_adds_at_most_one_step() -> None:
-    """A single poll call after a long pause advances the silence count by at most ping_ms."""
-    link = Link.with_config(CHECKED)
+@pytest.mark.parametrize(("mine", "theirs"), [(0, 0.1), (0.1, 0), (0, 0)])
+def test_both_sides_must_have_the_check_on(mine: float, theirs: float) -> None:
+    link = Link(PeerState(Config(ping=mine)), PeerState(Config(ping=theirs)))
     link.connect()
-
-    # Jump forward by 1000 * silence_ms in one poll call.
-    # Rule 6: each clock reading adds at most one step, so silence must not be reported.
-    big_jump = 1000 * SILENCE_MS
-    events = link.requester.poll(big_jump)
-    # The count may have grown by at most ping_ms (one step).  With silence=400ms that is
-    # less than the limit, so no silent close here.
-    assert not any(isinstance(e, Closed) for e in events)
-
-    # A second call at the same time must not advance the count again (elapsed = 0).
-    events2 = link.requester.poll(big_jump)
-    assert not any(isinstance(e, Closed) for e in events2)
+    assert not link.requester.checked
+    assert not link.replier.checked
+    for now in range(25, 2000, 25):
+        assert link.requester.poll(now) == []
+        assert link.replier.poll(now) == []
+        link.pump()
 
 
-# --- Config validation ------------------------------------------------------
+def test_checked_is_false_without_a_connection() -> None:
+    link = Link.with_config(CHECKED)
+    assert not link.requester.checked
+    link.connect()
+    assert link.requester.checked
+    link.disconnect()
+    assert not link.requester.checked
 
 
-def test_silence_zero_with_ping_set_raises() -> None:
-    with pytest.raises(ValueError, match="silence"):
-        PeerState(Config(ping=1.0, silence=0.0))
+@pytest.mark.parametrize("ping", [0, 0.1])
+def test_the_preface_offers_the_check_when_it_is_on(ping: float) -> None:
+    state = PeerState(Config(ping=ping))
+    state.connected(0)
+    assert state.data_to_send()[6] == (0b11 if ping else 0b01)
 
 
-def test_negative_ping_raises() -> None:
-    with pytest.raises(ValueError, match="ping"):
-        PeerState(Config(ping=-1.0))
+@pytest.mark.parametrize(
+    "config",
+    [
+        Config(ping=-1),
+        Config(ping=0.0001),
+        Config(silence=0),
+        Config(silence=-1),
+        Config(ping=0, silence=-1),
+        Config(ping=1e10),
+    ],
+)
+def test_link_check_settings_out_of_range(config: Config) -> None:
+    with pytest.raises(ValueError, match=r"ping|silence|range"):
+        PeerState(config)
 
 
-# --- Silent is a subclass of ProtocolError -----------------------------------
+# --- Peer and Server ---------------------------------------------------------
 
 
-def test_silent_is_a_protocol_error() -> None:
-    from rulfo import ProtocolError
+class Mutable:
+    """A transport that can stop delivering without closing.
 
-    err = Silent("RF_ERR_SILENT")
-    assert isinstance(err, ProtocolError)
-    assert err.status == "RF_ERR_SILENT"
+    ``muted`` stops both directions of this end, ``loses`` only what this end sends.
+    """
+
+    def __init__(self, inner: Transport) -> None:
+        self.inner = inner
+        self.muted = False
+        self.loses = False
+
+    async def send(self, data: bytes) -> None:
+        if not (self.muted or self.loses):
+            await self.inner.send(data)
+
+    async def recv(self) -> bytes:
+        while True:
+            data = await self.inner.recv()
+            if not data or not self.muted:
+                return data
+
+    async def close(self) -> None:
+        await self.inner.close()
+
+
+@contextlib.asynccontextmanager
+async def closing(*peers: Peer | Server) -> AsyncGenerator[None]:
+    try:
+        yield
+    finally:
+        for peer in peers:
+            await peer.aclose()
+
+
+def test_idle_peers_stay_connected() -> None:
+    async def test() -> None:
+        left, right = Peer(config=QUICK), Peer(handlers={"echo": echo}, config=QUICK)
+        near, far = memory_pair()
+        async with closing(left, right):
+            tasks = [asyncio.create_task(left.serve(near)), asyncio.create_task(right.serve(far))]
+            await until(lambda: left.checked and right.checked)
+            await asyncio.sleep(0.5)  # 5 times the silence limit
+            assert not any(task.done() for task in tasks)
+            assert (await left.request("echo", b"x", timeout=5)).one() == b"x"
+        await asyncio.gather(*tasks)
+
+    run(test)
+
+
+def test_a_blocked_event_loop_does_not_report_silence() -> None:
+    async def test() -> None:
+        left, right = Peer(config=QUICK), Peer(config=QUICK)
+        near, far = memory_pair()
+        async with closing(left, right):
+            tasks = [asyncio.create_task(left.serve(near)), asyncio.create_task(right.serve(far))]
+            await until(lambda: left.checked and right.checked)
+            time.sleep(0.4)  # noqa: ASYNC251 -- the pause this test is about
+            await asyncio.sleep(0.2)
+            assert not any(task.done() for task in tasks)
+        await asyncio.gather(*tasks)
+
+    run(test)
+
+
+def test_a_connection_that_goes_silent_raises_silent_on_both_sides() -> None:
+    async def test() -> None:
+        left, right = Peer(config=QUICK), Peer(config=QUICK)
+        near, far = (Mutable(end) for end in memory_pair())
+        async with closing(left, right):
+            tasks = [asyncio.create_task(left.serve(near)), asyncio.create_task(right.serve(far))]
+            await until(lambda: left.checked and right.checked)
+            near.muted = far.muted = True
+            ended = await asyncio.gather(*tasks, return_exceptions=True)
+            # One side reports it. The other can learn it from the close that follows.
+            assert any(isinstance(end, Silent) for end in ended)
+            assert all(end is None or isinstance(end, Silent) for end in ended)
+            assert not left.connected
+            assert not left.checked
+
+    run(test)
+
+
+def test_a_request_open_at_a_silent_close_runs_once() -> None:
+    async def test() -> None:
+        gate = Gate()
+        client = Peer(config=QUICK)
+        worker = Peer(handlers={"gate": gate}, config=QUICK)
+        near, far = (Mutable(end) for end in memory_pair())
+        async with closing(client, worker):
+            first = [
+                asyncio.create_task(client.serve(near)),
+                asyncio.create_task(worker.serve(far)),
+            ]
+            await client.wait_connected()
+            call = asyncio.create_task(client.request("gate", b"x", timeout=5))
+            await until(lambda: len(gate.started) == 1)
+            near.muted = far.muted = True
+            await asyncio.gather(*first, return_exceptions=True)
+            assert not call.done()
+            a, b = memory_pair()
+            second = [asyncio.create_task(client.serve(a)), asyncio.create_task(worker.serve(b))]
+            gate.open.set()
+            result = await call
+            assert result.outcome is Outcome.COMPLETED
+            assert [reply.body for reply in result.replies] == [b"first", b"last"]
+            assert gate.started == [b"x"]
+        await asyncio.gather(*second)
+
+    run(test)
+
+
+def test_a_silent_party_leaves_the_server() -> None:
+    async def who(request: Request) -> bytes:
+        return request.caller.encode()
+
+    async def test() -> None:
+        server = Server(handlers={"who": who}, config=QUICK)
+        client = Peer(config=QUICK)
+        near, far = (Mutable(end) for end in memory_pair())
+        async with closing(client, server):
+            talking = asyncio.create_task(client.serve(near))
+            serving = asyncio.create_task(server.serve("a", far))
+            await until(lambda: server.connected == ("a",))
+            near.loses = True  # nothing of the client arrives at the server any more
+            with pytest.raises(Silent) as silent:
+                await serving
+            assert isinstance(silent.value, ProtocolError)
+            assert silent.value.status == "RF_ERR_SILENT"
+            assert server.connected == ()
+            result = await server.request("a", "echo", timeout=5)
+            assert result.outcome is Outcome.UNROUTABLE
+        await asyncio.gather(talking, return_exceptions=True)
+
+    run(test)

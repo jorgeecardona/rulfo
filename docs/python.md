@@ -115,10 +115,10 @@ many clients uses `rulfo.Server`, which keeps one `Peer` for each name: see [Ser
 What a connection can be (TCP, unix sockets, WebSockets, your own) is in
 [Transports](transports.md). rulfo does not encrypt or authenticate: use a transport that does.
 
-`peer.checked` is True when the connection is up and both sides announced link-check support
-(both have `Config.ping` > 0). When True, `serve` raises `Silent` if the other side stops
-sending for longer than `Config.silence`. See [Errors](errors.md) and
-[Operations](operations.md#link-check).
+Each side sends a PING every `Config.ping` seconds. When nothing arrives for `Config.silence`
+seconds, `serve` closes the connection and raises `rulfo.Silent`. `peer.checked` says whether this
+happens on the current connection: both sides need `ping` above 0. See the
+[link check](operations.md#link-check).
 
 ## Cancel
 

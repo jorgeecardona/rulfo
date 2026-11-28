@@ -23,15 +23,12 @@ def frames(data: bytes) -> list[bytes]:
     return cut
 
 
-_NO_PING = Config(ping=0)
-
-
 @dataclass
 class Link:
     """A requester and a replier. ``got`` and ``ran`` are the events each one gave."""
 
-    requester: PeerState = field(default_factory=lambda: PeerState(_NO_PING))
-    replier: PeerState = field(default_factory=lambda: PeerState(_NO_PING))
+    requester: PeerState = field(default_factory=PeerState)
+    replier: PeerState = field(default_factory=PeerState)
     now: int = 0
     got: list[Event] = field(default_factory=list[Event])
     ran: list[Event] = field(default_factory=list[Event])

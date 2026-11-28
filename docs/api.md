@@ -36,6 +36,8 @@ Every public name of `rulfo`, from the docstrings. Start with `Peer` for one rem
 
 ::: rulfo.ProtocolError
 
+::: rulfo.Silent
+
 ::: rulfo.Overloaded
 
 ::: rulfo.NotCompleted

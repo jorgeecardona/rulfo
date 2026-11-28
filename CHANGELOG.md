@@ -9,11 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `Config.ping` and `Config.silence`: enable link checking. When set, both sides send PING
-  frames and close the connection when the other side stops sending for longer than `silence`
-  seconds. The Python defaults are 10 s and 30 s; the C default is off.
-- `Silent`: a subclass of `ProtocolError` raised by `serve` when the other side is silent.
-- `Peer.checked`: True when both sides announced link-check support and the connection is up.
+- Link check: each side sends a PING every `Config.ping` seconds (10 by default) and closes a
+  connection on which nothing arrives for `Config.silence` seconds (30 by default).
+  `serve` then raises `rulfo.Silent`, a `ProtocolError`.
+- `Peer.checked` and `PeerState.checked`: whether the current connection is checked.
+- C core: `ping_ms` and `silent_ms` in `rf_config`, `RF_PING`, `RF_ERR_SILENT` and
+  `rf_capabilities`. The check is off in the C core until `ping_ms` is set. `rf_config` grew, so
+  a C program must be built again.
+
+### Changed
+
+- A connection that is silent for 30 seconds is now closed. A name whose connection is closed
+  leaves `Server.connected`, and a request to it is `unroutable`, where it waited until its
+  deadline before.
+- The check needs both sides: with rulfo 0.1.14 or earlier on one side, nothing changes.
 
 ## [0.1.14] - 2026-11-28
 

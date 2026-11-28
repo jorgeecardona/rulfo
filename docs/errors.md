@@ -11,6 +11,7 @@ Every exception of rulfo is a subclass of `rulfo.RulfoError`.
 |---|---|---|---|
 | `rulfo.PeerClosed` | `request`, `request_copy`, `wait_connected`, `serve` | `aclose` was called. A request that was open at that time fails with it too. | Stop using this `Peer` or `Server`. End the reconnect loop. |
 | `rulfo.ProtocolError` | `serve` | The other side sent bytes that are not rulfo, or the handshake took longer than `Config.handshake`. | Connect again after a wait. `error.status` names the cause. If it repeats, the other side is not rulfo, or the two sides differ in `max_length`. |
+| `rulfo.Silent` | `serve` | Nothing arrived for longer than the silence limit: the network drops the bytes, the other side died, or it did not run for that long. | Connect again after a wait. Open requests stay open until their deadline. It is a `ProtocolError`, so catch it first. |
 | `rulfo.Overloaded` | `serve` | The other side reads too little of what this side sends. | Connect again after a wait. |
 | `OSError` and others | `serve` | The transport raised it: a connection that broke, for example. | Connect again after a wait. |
 | `rulfo.NotCompleted` | `Result.one()` | The outcome is not `completed`. | Read `error.result.outcome`. |
@@ -22,8 +23,8 @@ Every exception of rulfo is a subclass of `rulfo.RulfoError`.
 | `ValueError` | `Request.reply` | A body above `max_length`. | Send smaller replies. |
 | `RuntimeError` | `Request.reply` | The handler of this request has finished. | Call `reply` only while the handler runs. |
 
-`rulfo.Silent` is a subclass of `ProtocolError` raised by `serve` when the other side stopped
-sending for longer than `Config.silence`. Enable it by setting `Config.ping` above 0.
+`Silent` needs the [link check](operations.md#link-check) on both sides. It is on by default.
+rulfo 0.1.14 and earlier do not have it: with such a side, a silent connection raises nothing.
 
 Three status names of `ProtocolError`, from real runs:
 

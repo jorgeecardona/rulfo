@@ -31,7 +31,7 @@ one or many replies, in order, and then one outcome: `completed`, `busy`, `expir
 Use it between two services, or between a service and its workers, when the caller must know
 what happened to each request: it ran, it did not run, or that is unknown.
 
-Status: early. Only the `request` operation is built, and the API can change.
+Status: early. Only the `request` operation and the link check are built, and the API can change.
 
 ## Install
 
@@ -151,6 +151,8 @@ schema, or a language other than Python. rulfo has none of them.
 - A request stays open across a reconnect. Replies lost in the reconnect are sent again, up to
   a memory limit.
 - Limits with a stated result: a replier at `max_running` refuses with `busy`.
+- A silent connection is closed: each side sends a PING every 10 s and raises `rulfo.Silent`
+  after 30 s without a byte.
 - Many clients: `rulfo.Server` keeps one `Peer` for each name, and your program accepts the
   connections.
 - A request that a second process can take over: `request_copy` sends an id and a deadline that you

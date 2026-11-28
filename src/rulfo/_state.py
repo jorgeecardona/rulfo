@@ -21,6 +21,7 @@ from rulfo._types import (
 )
 
 _CData = Any  # what cffi returns has no type
+_TICK = 0.001  # seconds: the core counts in milliseconds
 _ID_SIZE = 16
 _NEVER = 2**64 - 1
 _STATUS: dict[int, str] = dict(ffi.typeof("rf_status").elements)
@@ -76,11 +77,11 @@ def _bytes(data: _CData) -> bytes:
 def _config(config: Config) -> _CData:
     made = ffi.new("rf_config *")
     lib.rf_config_default(made)
-    if config.ping < 0:
-        msg = "ping cannot be negative"
+    if config.ping < 0 or 0 < config.ping < _TICK:
+        msg = "ping is 0 (no link check) or at least 0.001 seconds"
         raise ValueError(msg)
-    if config.ping > 0 and config.silence <= 0:
-        msg = "silence must be above 0 when ping is set"
+    if config.ping > 0 and config.silence < _TICK:
+        msg = "silence is at least 0.001 seconds when ping is set"
         raise ValueError(msg)
     if min(config.replay_bytes, config.replay_bytes_per_request) < 0:
         msg = "a replay limit cannot be negative"
@@ -148,6 +149,12 @@ class PeerState:
         return self._ready
 
     @property
+    def checked(self) -> bool:
+        """Whether this connection is checked for silence: both sides have the link check on."""
+        theirs = lib.rf_capabilities(self._peer)  # 0 before their preface and without one
+        return self.config.ping > 0 and bool(theirs & lib.RF_CAP_LINK_CHECK)
+
+    @property
     def open_requests(self) -> int:
         """Requests of this side without an outcome."""
         return len(self._open)
@@ -187,6 +194,8 @@ class PeerState:
 
     def receive(self, data: bytes, now: int) -> list[Event]:
         """Reads bytes from the other side, cut anywhere, and returns what happened."""
+        if not data:
+            return self.poll(now)  # the core counts bytes passed to it again as heard
         events: list[Event] = []
         self._in += data
         buffer = ffi.from_buffer("uint8_t[]", self._in)
@@ -218,6 +227,7 @@ class PeerState:
                 break
             self._handle(now, events)
             self._flush()
+        self._flush()  # a call that gives no event can still queue a PING
         # Past the deadline the requester drops every reply: the stored ones have no use.
         while self._free_at and self._free_at[0][0] <= now:
             _, request_id = heapq.heappop(self._free_at)

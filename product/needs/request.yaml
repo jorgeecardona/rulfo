@@ -101,5 +101,6 @@ needs:
     sources:
       - {kind: assumption, date: 2026-11-28, locator: "docs/operations.md#link-check"}
     proofs:
-      - "test:tests/test_link_check.py::test_timer_runs_with_no_open_requests"
-      - "test:tests/test_link_check.py::test_half_frame_then_silence_raises_closed"
+      - "test:tests/test_link_check.py::test_a_connection_that_goes_silent_raises_silent_on_both_sides"
+      - "test:tests/test_link_check.py::test_a_silent_party_leaves_the_server"
+      - "test:tests/test_link_check_conformance.py::test_peer_state_replays_the_link_check_model"

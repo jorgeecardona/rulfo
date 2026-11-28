@@ -41,6 +41,9 @@ def test_a_request_with_replies_arrives_however_the_bytes_are_cut(chunk: int) ->
     assert link.requester.open_requests == 0
 
 
+NO_PING = Config(ping=0)
+
+
 def test_a_large_body_goes_through_in_small_pieces() -> None:
     link = Link()
     link.connect()
@@ -118,7 +121,7 @@ def test_replies_that_are_not_stored_are_not_sent_again(config: Config) -> None:
 
 
 def test_stored_replies_are_freed_at_the_deadline_and_the_id_after_the_keep_time() -> None:
-    link = Link()
+    link = Link.with_config(NO_PING)  # the link check has a timer of its own
     link.connect()
     assert link.replier.next_time() is None
     link.request()
@@ -139,7 +142,7 @@ def test_stored_replies_are_freed_at_the_deadline_and_the_id_after_the_keep_time
 
 
 def test_the_timer_follows_the_open_requests() -> None:
-    link = Link()
+    link = Link.with_config(NO_PING)  # the link check has a timer of its own
     assert link.requester.next_time() is None
     link.requester.connected(10)
     assert link.requester.next_time() == 10 + 5000 + 1
@@ -276,7 +279,7 @@ def test_a_body_above_the_largest_length_is_refused() -> None:
 
 
 def test_refused_requests_leave_nothing_to_free() -> None:
-    link = Link()
+    link = Link.with_config(NO_PING)  # the link check has a timer of its own
     link.connect()
     for n in range(100):
         link.requester.request(bytes([n]) * 16, "op", b"", 1000, 0)

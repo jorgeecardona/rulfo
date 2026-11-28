@@ -128,7 +128,7 @@ for any number of ticks) and one large frame in each run. The settings are small
 | Not early | A side reports silence only after it ran without a byte for longer than its limit, less one tick for each of its pauses. | closing only above the limit (5), a pause that adds one step (6) |
 | Not late | A side that ran without a byte for longer than its limit and one tick is not still waiting. | ignoring what the side sends (3) |
 | Old peers | Without the bit in both prefaces there is no PING and no report. | checking the bit (1) |
-| One PING | No direction holds two PINGs that were not read. | queuing one PING at a time (8) |
+| One PING | No two PINGs wait behind a large frame. | queuing one PING at a time (8) |
 
 Without pauses, "Not early" says the same as the condition of rule 5. It finds only a check that
 closes one tick early.
@@ -143,6 +143,17 @@ Two more checks:
 The tests also show that these states can happen: a report after a cut, after a crash, and about a
 side that did not run for long, and two sides that stop together and both go on.
 
+### The code
+
+`tests/test_link_check_conformance.py` takes 3000 random runs of the model and makes the same
+calls on two `PeerState`, the Python layer over the C core: time passes, a side pauses or goes on,
+a side crashes, the connection is cut. After every step the model and the code agree on which side
+reported silence.
+
+It does not replay large frames, two sides with different ping times, a check that happens before
+the side reads what already arrived, or what a side does with a PING behind a large frame. The C
+tests in `core/` and `tests/test_link_check.py` cover parts of these.
+
 ### What it does not prove
 
 - Real times. A network that delays a PING for longer than the limit gives a report. The model
@@ -152,6 +163,6 @@ side that did not run for long, and two sides that stop together and both go on.
 - Two clocks that run at different speeds.
 - A reconnect. Rule 7 (open requests are sent again) is not in this model.
 - The CLOCK frame. The model starts with the first PING of each side already sent.
-- Rule 8 as the code will do it. In the model a PING waits until the other side reads it. In the
-  code it waits until the transport took it.
-- The bytes, and the C and Python code.
+- Rule 8 in full. In the model a PING waits only behind a large frame. In the code it waits
+  until the transport took it.
+- The bytes, and the C and Python code beyond the runs in [The code](#the-code).

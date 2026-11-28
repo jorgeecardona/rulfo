@@ -111,8 +111,9 @@ class Side:
 class Wire:
     """What is on the way in one direction.
 
-    ``pings``: PINGs not yet read. ``busy``: a large frame is being sent, and PINGs wait behind
-    it. ``piece``: a part of the large frame arrived and is not yet read.
+    ``busy``: a large frame is being sent. ``pings``: 1 when a PING was sent and not yet read. The
+    receiver reads several as one. While a large frame is sent, a PING waits behind it, and rule 8
+    allows one. ``piece``: a part of the large frame arrived and is not yet read.
     """
 
     pings: int = 0
@@ -161,7 +162,8 @@ def _put_wire(world: World, i: int, wire: Wire) -> World:
 def _send_ping(rules: Rules, i: int) -> Action[World]:
     def guard(w: World) -> bool:
         side = w.sides[i]
-        waits = w.wires[i].pings > 0 and not rules.queues_every_ping
+        wire = w.wires[i]
+        waits = wire.busy and wire.pings > 0 and not rules.queues_every_ping
         return (
             rules.pings
             and rules.acts(i)
@@ -177,7 +179,10 @@ def _send_ping(rules: Rules, i: int) -> Action[World]:
         w = _put_side(w, i, side)
         if w.cut:
             return w  # the bytes leave this side and never arrive
-        return _put_wire(w, i, replace(w.wires[i], pings=min(w.wires[i].pings + 1, 2)))
+        wire = w.wires[i]
+        # Behind a large frame the PINGs queue up. Otherwise the transport takes each at once.
+        pings = min(wire.pings + 1, 2) if wire.busy else max(wire.pings, 1)
+        return _put_wire(w, i, replace(wire, pings=pings))
 
     return Action(f"send_ping_{i}", guard, apply, fair="weak")
 
@@ -375,7 +380,7 @@ def _invariants(rules: Rules) -> dict[str, Callable[[World], bool]]:
         )
 
     def one_ping_waits(w: World) -> bool:
-        """No direction holds two PINGs that were not read."""
+        """No two PINGs wait behind a large frame."""
         return all(wire.pings <= 1 for wire in w.wires)
 
     return {

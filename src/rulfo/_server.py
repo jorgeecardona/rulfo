@@ -62,6 +62,7 @@ class Server:
         Raises:
             PeerClosed: ``serve`` was called after ``aclose``.
             ProtocolError: The other side broke the wire format, or the handshake took too long.
+            Silent: A ``ProtocolError``: nothing arrived for longer than the silence limit.
             Overloaded: The other side takes too little of what this side sends.
             Exception: What ``transport`` raises.
         """
