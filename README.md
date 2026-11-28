@@ -163,7 +163,7 @@ schema, or a language other than Python. rulfo has none of them.
   [Transports](https://cardona-oss.gitlab.io/rulfo/transports/).
 - `rulfo.PeerState`: the same logic without I/O and without a clock, for another event loop.
 - The rules are checked with a [musil](https://pypi.org/project/musil/) model. A test replays
-  12000 random runs of that model on the library.
+  20000 random runs of that model on the library.
 
 ## Limits
 

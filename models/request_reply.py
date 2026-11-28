@@ -67,6 +67,16 @@ class Rules:
       again with a known id: all of them, then the end if it was sent. It can also do nothing.
     - ``takes_next_only``: whether the requester takes only the next reply number of a replier.
 
+    - ``takeovers``: how many times a new requester process takes the request over. The process
+      before it is gone, with its connections. The new one sends a copy to each replier when it
+      has a connection to it. There is no takeover when ``redeliver`` sends no repeat: a
+      replier that does not drop repeated ids must not get a second copy.
+    - ``marks_takeover``: whether that copy is marked as sent again.
+    - ``takeover_waits``: whether the new process waits for a connection until the deadline.
+      When false, it can answer ``unroutable`` while it has no connection.
+    - ``may_start_unconnected``: whether the first process can have no connection when it sends.
+      It sends no copy then, and the outcome is ``unroutable``.
+
     A replier always looks up the id first: a copy with a known id never runs and is never
     refused.
     - ``forget``: when a replier may drop the id from its store. ``after_every_deadline`` is the
@@ -99,6 +109,10 @@ class Rules:
     reads_old_connection: bool = False
     replays: bool = True
     takes_next_only: bool = True
+    takeovers: int = 0
+    marks_takeover: bool = True
+    takeover_waits: bool = True
+    may_start_unconnected: bool = False
 
 
 @dataclass(frozen=True)
@@ -123,6 +137,9 @@ class Replier:
     passed. ``lost_end`` records that a connection drop lost the end of the handler. ``past`` holds the connections whose deadline passed. Only ``after_own_deadline``
     needs ``past`` and keeps ``taken`` after the start: the design drops the unread copies of a
     connection when its deadline passes, which is all that the deadline does there.
+
+    ``waiting`` means that the requester process that took over has no connection to this replier
+    yet. It sent no copy to it, and every frame that the replier sends is lost.
     """
 
     phase: Phase = "idle"
@@ -137,6 +154,7 @@ class Replier:
     past: frozenset[int] = frozenset()
     all_past: bool = False
     lost_end: bool = False
+    waiting: bool = False
 
 
 @dataclass(frozen=True)
@@ -153,6 +171,8 @@ class World:
     """The requester, the repliers and the fault counters.
 
     ``late`` counts replies handed to the caller after the outcome. It must stay 0.
+    ``streams`` and ``outcome`` belong to the requester process that lives now. ``unconnected``
+    records that a process answered ``unroutable``, or would have, for lack of a connection.
     """
 
     repliers: tuple[Replier, ...]
@@ -166,6 +186,8 @@ class World:
     redeliveries: int = 0
     refusals: int = 0
     retries: int = 0
+    takeovers: int = 0
+    unconnected: bool = False
 
 
 def _with_replier(s: World, i: int, r: Replier) -> World:
@@ -185,9 +207,55 @@ def _send(rules: Rules) -> Callable[[World], World]:
     return apply
 
 
+def _send_unconnected(rules: Rules) -> Callable[[World], World]:
+    def apply(s: World) -> World:
+        outcome = "unroutable" if rules.detects_no_replier else None
+        return replace(s, sent=True, unconnected=True, outcome=outcome)
+
+    return apply
+
+
+def _queued(r: Replier, *sent: Frame) -> tuple[Frame, ...]:
+    """The outbox of ``r`` after it sent the frames. Without a connection they are lost."""
+    return r.outbox if r.waiting else (*r.outbox, *sent)
+
+
+def _closed(r: Replier, *, readable: bool) -> Replier:
+    """``r`` after its connection closed. ``readable``: the requester still reads the old one."""
+    lost = not readable and any(isinstance(f, End) and not f.busy for f in r.outbox)
+    return replace(
+        r,
+        lost_end=r.lost_end or lost,
+        conn=r.conn + 1,
+        old=(*r.old, *(Copy(marked, r.conn) for marked in r.inbox)),
+        inbox=(),
+        outbox=r.outbox if readable else (),
+    )
+
+
+def _takeover(s: World) -> World:
+    """A new requester process has the request. It received nothing and has no connection.
+
+    A takeover after the old process got its outcome needs no action of its own: the repliers are
+    in the same state as in a run where the frames that gave the outcome were still in flight.
+    """
+    repliers = tuple(replace(_closed(r, readable=False), waiting=True) for r in s.repliers)
+    return replace(
+        s, repliers=repliers, streams=(Stream(),) * len(s.streams), takeovers=s.takeovers + 1
+    )
+
+
+def _connect(rules: Rules, i: int) -> Callable[[World], World]:
+    def apply(s: World) -> World:
+        copy = (rules.marks_takeover,)
+        return _with_replier(s, i, replace(s.repliers[i], waiting=False, inbox=copy))
+
+    return apply
+
+
 def _redeliver(s: World) -> World:
     repliers = tuple(
-        r if st.ended else replace(r, inbox=(*r.inbox, True))
+        r if st.ended or r.waiting else replace(r, inbox=(*r.inbox, True))
         for r, st in zip(s.repliers, s.streams, strict=True)
     )
     return replace(s, repliers=repliers, redeliveries=s.redeliveries + 1)
@@ -246,7 +314,7 @@ def _replay(i: int, *, old: bool = False) -> Callable[[World], World]:
         again: tuple[Frame, ...] = tuple(Reply(number) for number in range(r.sent))
         if r.phase == "ended":
             again = (*again, End(r.sent))
-        return _with_replier(s, i, replace(r, outbox=(*r.outbox, *again)))
+        return _with_replier(s, i, replace(r, outbox=_queued(r, *again)))
 
     return apply
 
@@ -255,7 +323,7 @@ def _refuse(rules: Rules, i: int) -> Callable[[World], World]:
     def apply(s: World) -> World:
         r = s.repliers[i]
         answers = _taken(r).conn == r.conn or rules.refuses_on_closed
-        outbox = (*r.outbox, End(0, busy=True)) if answers else r.outbox
+        outbox = _queued(r, End(0, busy=True)) if answers else r.outbox
         refused = replace(r, phase="idle", remembers=False, taken=None, outbox=outbox)
         return replace(_with_replier(s, i, refused), refusals=s.refusals + 1)
 
@@ -276,17 +344,8 @@ def _disconnect(rules: Rules, i: int) -> Callable[[World], World]:
             and not s.streams[i].ended
             and s.redeliveries < rules.redeliveries
         )
-        lost = not rules.reads_old_connection and any(
-            isinstance(f, End) and not f.busy for f in r.outbox
-        )
-        r = replace(
-            r,
-            lost_end=r.lost_end or lost,
-            conn=r.conn + 1,
-            old=(*r.old, *(Copy(marked, r.conn) for marked in r.inbox)),
-            inbox=(True,) if again else (),
-            outbox=r.outbox if rules.reads_old_connection else (),
-        )
+        r = _closed(r, readable=rules.reads_old_connection)
+        r = replace(r, inbox=(True,) if again else ())
         return replace(
             _with_replier(s, i, r),
             disconnects=s.disconnects + 1,
@@ -302,7 +361,7 @@ def _retry(s: World) -> World:
         s,
         outcome=None,
         retries=s.retries + 1,
-        repliers=tuple(replace(r, inbox=(*r.inbox, False)) for r in s.repliers),
+        repliers=tuple(r if r.waiting else replace(r, inbox=(*r.inbox, False)) for r in s.repliers),
         streams=(Stream(),) * len(s.streams),
     )
 
@@ -323,7 +382,7 @@ def _taken(r: Replier) -> Copy:
 def _reply(i: int) -> Callable[[World], World]:
     def apply(s: World) -> World:
         r = s.repliers[i]
-        outbox = (*r.outbox, Reply(r.sent))
+        outbox = _queued(r, Reply(r.sent))
         return _with_replier(s, i, replace(r, sent=r.sent + 1, outbox=outbox))
 
     return apply
@@ -332,7 +391,8 @@ def _reply(i: int) -> Callable[[World], World]:
 def _end(i: int) -> Callable[[World], World]:
     def apply(s: World) -> World:
         r = s.repliers[i]
-        return _with_replier(s, i, replace(r, phase="ended", outbox=(*r.outbox, End(r.sent))))
+        ended = replace(r, phase="ended", outbox=_queued(r, End(r.sent)))
+        return _with_replier(s, i, replace(ended, lost_end=r.lost_end or r.waiting))
 
     return apply
 
@@ -473,6 +533,7 @@ def _replier_actions(rules: Rules, i: int) -> list[Action[World]]:
             lambda s: (
                 s.disconnects < rules.disconnects
                 and s.sent
+                and not at(s).waiting
                 and (s.outcome is None or bool(at(s).inbox) or bool(at(s).outbox))
             ),
             _disconnect(rules, i),
@@ -484,8 +545,25 @@ def _replier_actions(rules: Rules, i: int) -> list[Action[World]]:
             lambda s, conn=conn: _may_expire(rules, at(s), conn),
             _expire(rules, i, conn),
         )
-        for conn in range(rules.disconnects + 1)
+        for conn in range(rules.disconnects + rules.takeovers + 1)
     )
+    if rules.takeovers:
+        # The new process gets its connection to this replier and sends its copy.
+        actions.append(
+            Action(
+                f"R{i}_connect",
+                lambda s: at(s).waiting and s.outcome is None,
+                _connect(rules, i),
+            )
+        )
+        if not rules.takeover_waits:
+            actions.append(
+                Action(
+                    f"R{i}_no_connection",
+                    lambda s: at(s).waiting and s.outcome is None,
+                    lambda s: replace(s, outcome="unroutable", unconnected=True),
+                )
+            )
     if rules.may_hang:
         # A handler that never ends. A dead state, because a run with an enabled action goes on.
         actions.append(
@@ -525,9 +603,18 @@ def _no_reply_after_the_end(s: World) -> bool:
 
 
 def _unroutable_iff_no_replier(s: World) -> bool:
+    """``unroutable`` is the outcome of a requester without a replier, and its only outcome.
+
+    Without a replier: the model has none, or the requester had no connection and did not wait.
+    """
     if s.outcome is None:
         return True
-    return (s.outcome == "unroutable") == (not s.repliers)
+    return (s.outcome == "unroutable") == (not s.repliers or s.unconnected)
+
+
+def _unroutable_did_not_run(s: World) -> bool:
+    """Checked in every state after the outcome too: no replier runs the request later."""
+    return s.outcome != "unroutable" or all(r.runs == 0 for r in s.repliers)
 
 
 def request_model(rules: Rules | None = None) -> Model[World]:
@@ -544,6 +631,22 @@ def request_model(rules: Rules | None = None) -> Model[World]:
                 _redeliver,
             )
         )
+    if rules.may_start_unconnected:
+        actions.append(
+            Action(
+                "send_unconnected",
+                lambda s: not s.sent and bool(s.repliers),
+                _send_unconnected(rules),
+            )
+        )
+    if rules.takeovers and _resends(rules):
+        actions.append(
+            Action(
+                "takeover",
+                lambda s: s.sent and s.outcome is None and s.takeovers < rules.takeovers,
+                _takeover,
+            )
+        )
     if rules.retry != "never":
         actions.append(Action("retry", lambda s: _may_retry(rules, s), _retry))
     if rules.deadline:
@@ -555,8 +658,9 @@ def request_model(rules: Rules | None = None) -> Model[World]:
                 fair="weak",
             )
         )
+    takeovers = rules.takeovers if _resends(rules) else 0
     for i in range(rules.repliers):
-        actions += _replier_actions(rules, i)
+        actions += _replier_actions(replace(rules, takeovers=takeovers), i)
     return Model(
         init=World(
             repliers=(Replier(),) * rules.repliers,
@@ -570,6 +674,7 @@ def request_model(rules: Rules | None = None) -> Model[World]:
             "no-reply-twice": _no_reply_twice,
             "no-reply-after-the-end": _no_reply_after_the_end,
             "unroutable-iff-no-replier": _unroutable_iff_no_replier,
+            "unroutable-did-not-run": _unroutable_did_not_run,
         },
         terminal=lambda s: s.outcome is not None,
     )
@@ -603,6 +708,16 @@ def main() -> int:
 
     print("\n=== a replier that forgets the id when its handler is done ===")
     print(check_safety(Rules(forget="when_not_running")))
+
+    print("\n=== a second process takes the request over ===")
+    print(check_safety(Rules(takeovers=1)))
+    print(check_ends(Rules(takeovers=1)))
+
+    print("\n=== a takeover copy that is not marked as sent again ===")
+    print(check_safety(Rules(takeovers=1, marks_takeover=False)))
+
+    print("\n=== a takeover that does not wait for a connection ===")
+    print(check_safety(Rules(takeovers=1, takeover_waits=False)))
     return 0
 
 

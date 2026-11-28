@@ -5,11 +5,18 @@ objects for each replier. After every action they agree on the outcome, the repl
 each replier, the requests given to each handler and the replies delivered after the outcome. Half
 of the walks store replies and send them again, and half store none.
 
+A takeover is replayed: the requester gets a new ``PeerState`` with nothing open, the replier
+keeps its own, and after ``connect`` the new one sends the request with ``sent_before=True``.
+While the new requester has no connection, ``PeerState`` has no request: at the deadline the test
+sets ``expired`` itself, as ``Peer`` does for a call that waits.
+
 Not replayed, because one clock and one ``PeerState`` per replier cannot produce them:
 
 - a copy read from a closed connection;
 - a deadline that passes on one side only: before ``deadline`` no connection expires and no id
-  is forgotten, and after it no copy is read.
+  is forgotten, and after it no copy is read;
+- a first send without a connection (``may_start_unconnected``): ``PeerState.request`` raises,
+  and ``Peer`` turns that into ``unroutable``.
 """
 
 from __future__ import annotations
@@ -26,6 +33,7 @@ from rulfo import Config, Ended, Event, PeerState, Ready, ReplyReceived, Request
 
 DEADLINE = 1000
 KEEP = 60000
+WALKS = 4000
 REQUEST_ID = bytes(range(16))
 KEY = "op"
 BODY = b"ask"
@@ -43,6 +51,7 @@ class Pair:
     requests: int = 0  # RequestReceived events of the replier
     refused: int = 0  # calls of refuse
     outcome: str | None = None
+    waiting: bool = False  # after a takeover, until the new requester has a connection
 
 
 class Run:
@@ -55,8 +64,8 @@ class Run:
         self.seen = seen
         # The link check is off: the request model has no PING.
         replay_bytes = 1024 if replay else 0
-        config = Config(keep=KEEP / 1000, max_ids=4, replay_bytes=replay_bytes, ping=0)
-        self.pairs = [Pair(PeerState(config), PeerState(config)) for _ in range(repliers)]
+        self.config = Config(keep=KEEP / 1000, max_ids=4, replay_bytes=replay_bytes, ping=0)
+        self.pairs = [Pair(PeerState(self.config), PeerState(self.config)) for _ in range(repliers)]
         for pair in self.pairs:
             assert self._join(pair) == []
 
@@ -98,9 +107,17 @@ class Run:
         elif all(outcomes):
             self.outcome = "busy" if "busy" in outcomes else "completed"
 
-    def _send(self, pair: Pair) -> None:
-        pair.requester.request(REQUEST_ID, KEY, BODY, DEADLINE, self.now)
+    def _send(self, pair: Pair, *, sent_before: bool = False) -> None:
+        pair.requester.request(REQUEST_ID, KEY, BODY, DEADLINE, self.now, sent_before=sent_before)
         pair.copies.append(pair.requester.data_to_send())
+
+    def _takeover(self, pair: Pair) -> None:
+        """The requester process is gone. A new one starts, with no connection."""
+        pair.replier.disconnected()
+        pair.copies.clear()
+        pair.frames.clear()
+        pair.requester = PeerState(self.config)
+        pair.received, pair.outcome, pair.waiting = 0, None, True
 
     def apply(self, name: str, before: World, after: World) -> None:
         """Do on ``PeerState`` what the model action ``name`` did from ``before`` to ``after``."""
@@ -112,10 +129,18 @@ class Run:
             for pair in self.pairs:
                 pair.received, pair.outcome = 0, None
                 self._send(pair)
+        elif name == "takeover":
+            for pair in self.pairs:
+                self._takeover(pair)
+            self.seen.add("a takeover")
         elif name == "deadline":
             self.now = max(self.now, DEADLINE)
             for pair in self.pairs:
                 self._take(pair, pair.requester.poll(self.now))
+                if pair.waiting:
+                    assert pair.requester.open_requests == 0
+                    pair.outcome = "expired"
+                    self.seen.add("expired while a takeover waits for a connection")
                 assert pair.outcome is not None
         else:
             replier, action = name.split("_", 1)
@@ -135,6 +160,11 @@ class Run:
             self._take(pair, pair.requester.receive(pair.frames.popleft(), self.now))
         elif action == "disconnect":
             self._reconnect(pair, resend=new.inbox == (True,))
+        elif action == "connect":
+            assert self._join(pair) == []
+            pair.waiting = False
+            assert new.inbox == (True,)
+            self._send(pair, sent_before=True)
         elif action == "forget":
             self._forget(pair)
         elif action.startswith("expire"):
@@ -153,9 +183,10 @@ class Run:
             pair.refused += 1
             pair.replier.refuse(REQUEST_ID)
         sent = frames(pair.replier.data_to_send())
-        if action == "refuse" and len(new.outbox) == len(old.outbox):
+        if len(new.outbox) == len(old.outbox):
             assert sent == []
-            self.seen.add("a refusal that is not sent")
+            assert action == "refuse" or old.waiting
+            self.seen.add("a refusal that is not sent" if action == "refuse" else "a lost frame")
             return
         assert len(sent) == 1
         pair.frames.append(sent[0])
@@ -269,6 +300,8 @@ def _walk(rules: Rules, seed: int, seen: set[str]) -> None:
                 seen.add(f"{state.outcome} after a retry")
             if state.outcome == "completed" and any(r.lost_end for r in state.repliers):
                 seen.add("completed after a lost end")
+            if state.takeovers:
+                seen.add(f"{state.outcome} after a takeover")
 
 
 ALWAYS = {
@@ -281,19 +314,33 @@ ALWAYS = {
     "replies sent again",
     "a forgotten id",
 }
+TAKEOVER = {
+    "a takeover",
+    "completed after a takeover",
+    "expired after a takeover",
+    "expired while a takeover waits for a connection",
+    "a lost frame",
+}
 
 
+# With two repliers and two takeovers, the walks do not reach a retry that completes.
 @pytest.mark.parametrize(
-    ("rules", "walks"),
+    ("rules", "always"),
     [
-        (Rules(), 4000),
-        (Rules(refusals=2, disconnects=2, redeliveries=2), 4000),
-        (Rules(repliers=2, max_replies=1, refusals=2), 4000),
+        (Rules(), ALWAYS),
+        (Rules(refusals=2, disconnects=2, redeliveries=2), ALWAYS),
+        (Rules(repliers=2, max_replies=1, refusals=2), ALWAYS),
+        (Rules(takeovers=1), ALWAYS | TAKEOVER),
+        (
+            Rules(repliers=2, max_replies=1, refusals=2, takeovers=2),
+            (ALWAYS | TAKEOVER) - {"completed after a retry"},
+        ),
     ],
-    ids=["one-replier", "more-faults", "two-repliers"],
+    ids=["one-replier", "more-faults", "two-repliers", "takeover", "two-repliers-takeovers"],
 )
-def test_peer_state_replays_the_model(rules: Rules, walks: int) -> None:
+def test_peer_state_replays_the_model(rules: Rules, always: set[str]) -> None:
     seen: set[str] = set()
-    for seed in range(walks):
+    for seed in range(WALKS):
         _walk(rules, seed, seen)
-    assert seen >= ALWAYS, ALWAYS - seen
+    assert seen >= always, always - seen
+    assert not {"busy after a takeover", "unroutable after a takeover"} & seen

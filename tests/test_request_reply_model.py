@@ -277,3 +277,115 @@ def test_taking_any_reply_number_delivers_a_reply_twice() -> None:
 
 def test_without_sending_again_no_reply_arrives_twice_anyway() -> None:
     assert_ok(check_safety(Rules(takes_next_only=False, replays=False)))
+
+
+TAKEOVER = Rules(takeovers=1)
+
+
+TWO_TAKEOVER = Rules(repliers=2, max_replies=1, takeovers=1, disconnects=0)
+
+
+@pytest.mark.parametrize(
+    "rules",
+    [TAKEOVER, replace(TWO_TAKEOVER, crashes=0, may_hang=False)],
+    ids=["one-replier", "two-repliers"],
+)
+def test_a_takeover_keeps_every_invariant_and_always_ends(rules: Rules) -> None:
+    assert_ok(check_safety(rules))
+    assert_ok(check_ends(rules))
+
+
+@pytest.mark.parametrize(
+    "rules",
+    [
+        Rules(takeovers=2, refusals=2),
+        Rules(takeovers=1, disconnects=2, redeliveries=2),
+        TWO_TAKEOVER,
+    ],
+    ids=["two-takeovers", "two-drops", "two-repliers-crash-and-hang"],
+)
+def test_a_takeover_with_more_faults_keeps_every_invariant(rules: Rules) -> None:
+    assert_ok(check_safety(rules))
+
+
+def test_a_takeover_can_happen_after_the_request_ran_and_then_complete() -> None:
+    assert _reachable(TAKEOVER, lambda s: s.repliers[0].waiting and s.repliers[0].runs == 1)
+    assert _reachable(
+        TAKEOVER,
+        lambda s: (
+            s.takeovers == 1
+            and s.outcome == "completed"
+            and s.repliers[0].lost_end
+            and s.streams[0].received == 2
+        ),
+    )
+
+
+def test_a_takeover_copy_can_be_the_one_that_runs() -> None:
+    def ran_the_new_copy(s: World) -> bool:
+        r = s.repliers[0]
+        return r.runs == 1 and r.conn == 1 and bool(r.old) and s.outcome == "completed"
+
+    assert _reachable(Rules(takeovers=1, disconnects=0), ran_the_new_copy)
+
+
+def test_after_a_takeover_the_outcome_is_never_busy_or_unroutable() -> None:
+    def wrong(s: World) -> bool:
+        return s.takeovers > 0 and s.outcome in ("busy", "unroutable")
+
+    assert not _reachable(Rules(takeovers=2, refusals=2), wrong)
+    # A refusal can still happen after a takeover: it is not sent, and the new copy runs.
+    assert _reachable(
+        TAKEOVER, lambda s: s.takeovers == 1 and s.refusals == 1 and s.outcome == "completed"
+    )
+
+
+def test_a_takeover_copy_that_is_not_marked_makes_busy_wrong() -> None:
+    assert_violates(
+        check_safety(Rules(takeovers=1, marks_takeover=False)),
+        invariant="refused-did-not-run",
+        via=["takeover", "R0_connect", "R0_refuse", "R0_receive_old"],
+    )
+
+
+def test_a_takeover_that_does_not_wait_for_a_connection_makes_unroutable_wrong() -> None:
+    assert_violates(
+        check_safety(Rules(takeovers=1, takeover_waits=False)),
+        invariant="unroutable-did-not-run",
+        via=["takeover", "R0_no_connection"],
+        where=lambda s: s.repliers[0].runs == 1,
+    )
+
+
+def test_a_takeover_without_a_connection_waits_and_expires_at_the_deadline() -> None:
+    assert _reachable(TAKEOVER, lambda s: s.outcome == "expired" and s.repliers[0].waiting)
+    assert_ok(check_ends(replace(TAKEOVER, crashes=0, may_hang=False, disconnects=0)))
+
+
+def test_there_is_no_takeover_for_a_replier_that_does_not_dedup() -> None:
+    rules = Rules(dedup=False, takeovers=1, disconnects=0)
+    assert_ok(check_safety(rules))
+    assert not _reachable(rules, lambda s: s.takeovers > 0)
+    assert_violates(
+        check_safety(replace(rules, redeliver="to_all")),
+        invariant="runs-at-most-once",
+        via=["takeover", "R0_connect"],
+    )
+
+
+UNCONNECTED = Rules(may_start_unconnected=True, takeovers=1)
+
+
+def test_a_first_send_without_a_connection_is_unroutable_and_nothing_runs() -> None:
+    def unroutable_with_a_replier(s: World) -> bool:
+        return s.outcome == "unroutable" and len(s.repliers) == 1
+
+    assert_ok(check_safety(UNCONNECTED))
+    assert_ok(check_ends(UNCONNECTED))
+    assert _reachable(UNCONNECTED, unroutable_with_a_replier)
+    assert not _reachable(UNCONNECTED, lambda s: s.unconnected and s.outcome == "expired")
+    assert_violates(
+        check_safety(replace(UNCONNECTED, detects_no_replier=False)),
+        invariant="unroutable-iff-no-replier",
+        via=["send_unconnected"],
+    )

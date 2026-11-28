@@ -66,7 +66,8 @@ Rules:
     its end.
 16. A requester that sends a copy, when another copy may already have been sent, marks it as
     sent again. Without a connection it waits for one until the deadline: `unroutable` would say
-    that nothing ran.
+    that nothing ran. It sends such a copy only to a replier that drops repeated ids, as in
+    rule 6.
 
 ### Replies lost in a reconnect
 
