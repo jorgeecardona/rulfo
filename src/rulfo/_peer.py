@@ -686,14 +686,20 @@ class Peer:
         It waits for room before each one, so the bytes that wait are at most the send buffer
         and one value. The state reads the store and queues the frame in one call: no value is
         held across a wait, and a change during the wait is in the frame (rule 6).
+
+        A reply and a request that wait for the same room go first. Without that, values that
+        change all the time would take every free place.
         """
         while True:
             await link.due.wait()
             link.due.clear()
             while self._state.due:
                 await self._drain()
+                await asyncio.sleep(0)  # the replies and requests that waited take the room
                 if link is not self._link:
                     return
+                if self._buffered() > self.config.send_buffer:
+                    continue
                 served = self._state.send_due()
                 self._after()
                 if not served:  # nothing to serve a mark with: do not spin

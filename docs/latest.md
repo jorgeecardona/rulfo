@@ -143,7 +143,8 @@ What else to know:
 
 - A watcher that does not read delays no other client of a `Server`, and no `put`.
 - A value and a reply share one connection. A large value delays the replies and the PINGs
-  behind it, and can make a request expire. Keep values small.
+  behind it, and can make a request expire. Keep values small. A reply that waits for room goes
+  before the next value.
 - A large value on a slow link is not closed as silent: every piece that arrives counts as
   heard. A link that delivers nothing for `Config.silence` seconds is closed, and the value
   starts again from its first byte on the next connection.

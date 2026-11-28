@@ -256,6 +256,33 @@ def test_put_never_waits_and_a_stalled_watcher_costs_one_value() -> None:
     run(test)
 
 
+def test_values_that_change_all_the_time_do_not_hold_back_a_reply() -> None:
+    async def test() -> None:
+        async with paired(holder=SMALL) as pair:
+            watches = [pair.watcher.watch(f"k{n}") for n in range(4)]
+            await pair.disconnect()
+            await pair.connect(delay=0.002)  # a slow link: values wait for room
+
+            async def change() -> None:
+                while True:
+                    for n in range(4):
+                        pair.holder.put(f"k{n}", BIG)
+                    await asyncio.sleep(0.001)
+
+            changing = asyncio.create_task(change())
+            try:
+                for watch in watches:
+                    await watch.get()
+                for _ in range(3):
+                    result = await pair.watcher.request("echo", b"x", timeout=5)
+                    assert result.one() == b"x"
+            finally:
+                changing.cancel()
+                await asyncio.gather(changing, return_exceptions=True)
+
+    run(test)
+
+
 def test_one_value_above_the_send_buffer_does_not_end_the_connection() -> None:
     """The limit of ``Overloaded`` counts the one value that the pump can add."""
 
