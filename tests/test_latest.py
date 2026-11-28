@@ -195,7 +195,7 @@ def test_put_without_a_store_raises_and_such_a_peer_offers_no_values() -> None:
                 removing("k")
         assert peer.store is None
         assert server.store is None
-        for holder, bits in ((Peer(), 0b011), (Peer(store=Store()), 0b111)):
+        for holder, bits in ((Peer(), 0b1011), (Peer(store=Store()), 0b1111)):
             near, far = memory_pair()
             task = asyncio.create_task(holder.serve(near))
             assert (await far.recv())[6] == bits

@@ -174,7 +174,11 @@ static void test_header_rules(void) {
         {RF_UNWATCH, 0x01, 0, 0, RF_ERR_FLAGS},
         {RF_UNWATCH, 0, 1, 0, RF_ERR_KEY},
         {RF_UNWATCH, 0, 0, 1, RF_ERR_ARGUMENT},
-        {0x06, 0, 0, 0, RF_ERR_KIND},
+        {RF_STOP, 0, 0, 0, RF_OK},
+        {RF_STOP, 0x01, 0, 0, RF_ERR_FLAGS},
+        {RF_STOP, 0, 1, 0, RF_ERR_KEY},
+        {RF_STOP, 0, 0, 1, RF_ERR_ARGUMENT},
+        {0x07, 0, 0, 0, RF_ERR_KIND},
         {0x0F, 0, 0, 0, RF_ERR_KIND},
         {0x13, 0, 0, 0, RF_ERR_KIND}, /* reserved */
         {0xFF, 0, 0, 0, RF_ERR_KIND},

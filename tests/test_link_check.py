@@ -130,7 +130,7 @@ def test_checked_is_false_without_a_connection() -> None:
 def test_the_preface_offers_the_check_when_it_is_on(ping: float) -> None:
     state = PeerState(Config(ping=ping))
     state.connected(0)
-    assert state.data_to_send()[6] == (0b11 if ping else 0b01)
+    assert state.data_to_send()[6] == (0b1011 if ping else 0b1001)
 
 
 @pytest.mark.parametrize(

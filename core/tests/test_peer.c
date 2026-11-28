@@ -60,7 +60,7 @@ static void test_handshake(void) {
     CHECK(rf_output(a.peer, out, sizeof out) == RF_PREFACE_SIZE);
     uint16_t capabilities = 0;
     CHECK(rf_preface_decode(out, RF_PREFACE_SIZE, &capabilities) == RF_OK);
-    CHECK(capabilities == (RF_CAP_DROPS_REPEATS | RF_CAP_VALUES));
+    CHECK(capabilities == (RF_CAP_DROPS_REPEATS | RF_CAP_VALUES | RF_CAP_STOP));
     /* No CLOCK before the other preface arrived. */
     CHECK(rf_output(a.peer, out, sizeof out) == 0);
 

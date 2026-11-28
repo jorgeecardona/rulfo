@@ -27,6 +27,8 @@ extern "C" {
 #define RF_CAP_LINK_CHECK 0x0002u
 /* Capability bit of the preface: this peer holds values: it accepts WATCH and UNWATCH. */
 #define RF_CAP_VALUES 0x0004u
+/* Capability bit of the preface: this peer accepts STOP. */
+#define RF_CAP_STOP 0x0008u
 
 #define RF_REQUEST_REPEAT 0x01u
 #define RF_REPLY_ERROR 0x01u
@@ -60,7 +62,8 @@ typedef enum {
     RF_ERR_EXPIRED,    /* the deadline has passed */
     RF_ERR_UNKNOWN_ID, /* no request with this id was taken, or it is forgotten */
     RF_OFFLINE,        /* not an error: recorded; keep the body, send nothing */
-    RF_DROPPED,        /* not an error: the refusal is not sent */
+    RF_DROPPED,        /* not an error: send nothing. A refusal that is not sent, or a frame of a
+                          request that the other side stopped */
     RF_ERR_SILENT,     /* the other side sent nothing for longer than the limit */
     RF_ERR_WATCH       /* a WATCH with an id that is watched on this connection */
 } rf_status;
@@ -71,6 +74,7 @@ typedef enum {
     RF_END = 0x03,
     RF_CLOCK = 0x04,
     RF_PING = 0x05,
+    RF_STOP = 0x06,
     RF_WATCH = 0x10,
     RF_VALUE = 0x11,
     RF_UNWATCH = 0x12
@@ -92,7 +96,7 @@ typedef struct {
     rf_id id;
     /* REQUEST: the deadline, in milliseconds on the requester's clock. REPLY: its number.
      * END: replies sent. CLOCK: the sender's clock in milliseconds. PING: the sender's ping time
-     * in milliseconds. VALUE: the version. WATCH and UNWATCH: 0. */
+     * in milliseconds. VALUE: the version. STOP, WATCH and UNWATCH: 0. */
     uint64_t argument;
     rf_bytes key;
     rf_bytes body;
@@ -250,7 +254,11 @@ typedef enum {
     /* Holder: the other side watches `key` with `id`. Mark the watch as due and answer it
      * with rf_value, also when nothing changed (rule 5), or end it with rf_watch_refuse. */
     RF_EV_WATCH,
-    RF_EV_UNWATCH /* Holder: the watch `id` is over. Its slot is free */
+    RF_EV_UNWATCH, /* Holder: the watch `id` is over. Its slot is free */
+    /* The requester of `id` stopped waiting: cancel the handler, then call rf_end. From now on
+     * rf_reply and rf_end return RF_DROPPED for `id` and nothing of it is sent (rule 18). The id
+     * stays kept. Given once, and only for a request that was taken and has no end. */
+    RF_EV_STOP
 } rf_event_kind;
 
 typedef enum {
@@ -333,13 +341,28 @@ rf_status rf_request(rf_peer *peer, rf_id id, rf_bytes key, size_t body_len, uin
  * Valid with and without a connection. RF_OK, or RF_ERR_UNKNOWN_ID when `id` is not open. */
 rf_status rf_abandon(rf_peer *peer, rf_id id);
 
+/* rf_abandon, and tells the replier, which cancels the handler (rules 17 and 18). Call it only
+ * for an id that no other process sends, now or later: a process that hands a request over to
+ * another one calls rf_abandon. A STOP has no answer, and it can be lost with its connection.
+ *
+ * RF_OK: the wait is over. `header` is a STOP: send it. It is written also when the copy went
+ * on an earlier connection: the replier can still run it.
+ * RF_OFFLINE: the wait is over, send nothing. There is no connection that can be used, or the
+ * other side does not accept STOP (its preface has no RF_CAP_STOP).
+ * RF_WOULD_BLOCK: the request is still open; take the bytes of rf_output and call again.
+ * RF_ERR_UNKNOWN_ID: `id` is not open. */
+rf_status rf_stop(rf_peer *peer, rf_id id, uint8_t header[RF_HEADER_SIZE]);
+
 /* The replier side. After RF_EV_REQUEST, the caller sends any number of replies and then one
  * end, or refuses. Each call writes a header; the caller sends it, then `body_len` bytes.
  *
  * rf_reply and rf_end return RF_OFFLINE without a connection that can be used: the core counted
  * the frame, the caller keeps the body for rf_reply_again and sends nothing now.
  * RF_ERR_UNKNOWN_ID, RF_ERR_STATE after the end, RF_WOULD_BLOCK (take the bytes of rf_output
- * first; nothing is counted), and a codec status for a bad flag or length. */
+ * first; nothing is counted), and a codec status for a bad flag or length.
+ *
+ * After RF_EV_STOP both return RF_DROPPED: send nothing. rf_reply counts nothing. rf_end ends
+ * the request, so the id can be forgotten after its keep time. */
 rf_status rf_reply(rf_peer *peer, rf_id id, size_t body_len, uint8_t flags,
                    uint8_t header[RF_HEADER_SIZE]);
 rf_status rf_end(rf_peer *peer, rf_id id, uint8_t header[RF_HEADER_SIZE]);
@@ -348,7 +371,7 @@ rf_status rf_end(rf_peer *peer, rf_id id, uint8_t header[RF_HEADER_SIZE]);
  * reply. The core forgets the id.
  * RF_OK: send the header.
  * RF_DROPPED: send nothing. The copy was marked as sent again, or the connection that brought
- * it has ended (rule 11).
+ * it has ended (rule 11), or the request was stopped.
  * RF_ERR_UNKNOWN_ID, RF_ERR_STATE after a reply or the end, RF_ERR_FLAGS, RF_WOULD_BLOCK. */
 rf_status rf_refuse(rf_peer *peer, rf_id id, uint8_t end_flag, uint8_t header[RF_HEADER_SIZE]);
 
@@ -357,8 +380,9 @@ rf_status rf_refuse(rf_peer *peer, rf_id id, uint8_t end_flag, uint8_t header[RF
  * so on until it returns RF_ERR_STATE; then call rf_end_again, which returns RF_ERR_STATE when
  * there is no end yet. Do not stop at the `number` of the event: a reply or the end can be sent
  * between the event and the replay, and the requester drops it then.
- * RF_ERR_NOT_READY, RF_ERR_UNKNOWN_ID, RF_ERR_STATE for a number or an end that was never sent,
- * RF_WOULD_BLOCK, and a codec status. */
+ * RF_ERR_NOT_READY, RF_ERR_UNKNOWN_ID, RF_ERR_STATE for a number or an end that was never sent
+ * and for a request that was stopped, RF_WOULD_BLOCK, and a codec status. RF_EV_REPEAT is not
+ * given for a request that was stopped. */
 rf_status rf_reply_again(rf_peer *peer, rf_id id, uint64_t number, size_t body_len,
                          uint8_t flags, uint8_t header[RF_HEADER_SIZE]);
 rf_status rf_end_again(rf_peer *peer, rf_id id, uint8_t header[RF_HEADER_SIZE]);

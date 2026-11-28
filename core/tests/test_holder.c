@@ -114,16 +114,17 @@ static void test_the_values_bit(void) {
     rf_config config;
     rf_config_default(&config);
     CHECK(config.max_watched == 64);
-    CHECK(preface_of(&config) == (RF_CAP_DROPS_REPEATS | RF_CAP_VALUES));
+    CHECK(preface_of(&config) == (RF_CAP_DROPS_REPEATS | RF_CAP_VALUES | RF_CAP_STOP));
     size_t with = rf_peer_size(&config);
     config.max_watched = 0;
-    CHECK(preface_of(&config) == RF_CAP_DROPS_REPEATS);
+    CHECK(preface_of(&config) == (RF_CAP_DROPS_REPEATS | RF_CAP_STOP));
     size_t without = rf_peer_size(&config);
     CHECK(without > 0 && with >= without + 64 * (16 + 8));
     config.max_watched = 1;
     config.ping_ms = 1000;
     config.silent_ms = 3000;
-    CHECK(preface_of(&config) == (RF_CAP_DROPS_REPEATS | RF_CAP_LINK_CHECK | RF_CAP_VALUES));
+    CHECK(preface_of(&config) ==
+          (RF_CAP_DROPS_REPEATS | RF_CAP_LINK_CHECK | RF_CAP_VALUES | RF_CAP_STOP));
 }
 
 /* A WATCH or an UNWATCH to a side whose own preface has no values bit is a protocol error. */

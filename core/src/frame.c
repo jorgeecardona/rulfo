@@ -130,6 +130,17 @@ static rf_status check_header(const rf_header *header) {
             return RF_ERR_ID;
         }
         return header->argument == 0 ? RF_ERR_ARGUMENT : RF_OK;
+    case RF_STOP:
+        if (flags != 0) {
+            return RF_ERR_FLAGS;
+        }
+        if (key_len != 0) {
+            return RF_ERR_KEY;
+        }
+        if (body_len != 0) {
+            return RF_ERR_BODY;
+        }
+        return header->argument != 0 ? RF_ERR_ARGUMENT : RF_OK;
     case RF_WATCH:
         if (flags != 0) {
             return RF_ERR_FLAGS;

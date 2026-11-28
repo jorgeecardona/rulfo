@@ -34,7 +34,8 @@ typedef struct {
     uint64_t repeated_on; /* the connection that RF_EV_REPEAT was given for */
     bool used;
     bool ended;
-    bool marked; /* that copy was marked as sent again */
+    bool marked;  /* that copy was marked as sent again */
+    bool stopped; /* a STOP was read: nothing more is sent for this id (rule 18) */
 } taken;
 
 /* A watch this side opened. It outlives a connection. */
@@ -180,8 +181,9 @@ void rf_connected(rf_peer *peer, uint64_t now) {
     reset_link(peer, LINK_PREFACE);
     peer->connection++;
     peer->connected_at = now;
-    /* This core always drops repeated ids. Announce link check when ping_ms is set. */
-    uint16_t caps = RF_CAP_DROPS_REPEATS;
+    /* This core always drops repeated ids and accepts STOP. Announce link check when ping_ms is
+     * set. */
+    uint16_t caps = RF_CAP_DROPS_REPEATS | RF_CAP_STOP;
     if (peer->config.ping_ms > 0) {
         caps |= RF_CAP_LINK_CHECK;
     }
@@ -305,6 +307,27 @@ rf_status rf_abandon(rf_peer *peer, rf_id id) {
     return RF_OK;
 }
 
+rf_status rf_stop(rf_peer *peer, rf_id id, uint8_t header[RF_HEADER_SIZE]) {
+    request *r = find_request(peer, &id);
+    if (r == NULL) {
+        return RF_ERR_UNKNOWN_ID;
+    }
+    /* A STOP goes only to a side that accepts it (rule 17). */
+    if (peer->link != LINK_READY || (peer->capabilities & RF_CAP_STOP) == 0) {
+        r->used = false;
+        return RF_OFFLINE;
+    }
+    if (peer->out_len > 0) {
+        return RF_WOULD_BLOCK;
+    }
+    rf_header frame = {.kind = RF_STOP, .id = id};
+    rf_status status = rf_header_encode(&frame, peer->config.max_length, header);
+    if (status == RF_OK) {
+        r->used = false;
+    }
+    return status;
+}
+
 /* Reports the outcome and frees the slot. */
 static void finish(request *r, rf_outcome outcome, rf_event *event) {
     event->kind = RF_EV_OUTCOME;
@@ -407,7 +430,7 @@ static rf_status read_request(rf_peer *peer, const rf_header *header, const uint
     if (known != NULL) {
         /* A known id never runs again (rule 9). A connection carries one copy (rule 12), so
          * a second one asks for nothing. */
-        if (marked && known->brought_on != peer->connection &&
+        if (marked && !known->stopped && known->brought_on != peer->connection &&
             known->repeated_on != peer->connection) {
             known->repeated_on = peer->connection;
             event->kind = RF_EV_REPEAT;
@@ -445,6 +468,19 @@ static rf_status read_request(rf_peer *peer, const rf_header *header, const uint
     return RF_OK;
 }
 
+static rf_status read_stop(rf_peer *peer, const rf_header *header, size_t *used,
+                           rf_event *event) {
+    *used = RF_HEADER_SIZE;
+    taken *t = find_taken(peer, &header->id);
+    /* A STOP for an id that is not known, or has ended, is dropped. The id stays (rule 18). */
+    if (t != NULL && !t->ended && !t->stopped) {
+        t->stopped = true;
+        event->kind = RF_EV_STOP;
+        event->id = header->id;
+    }
+    return RF_OK;
+}
+
 /* Writes the header of a frame that answers the other side: a REPLY, an END or a VALUE. */
 static rf_status answer_header(const rf_peer *peer, uint8_t kind, uint8_t flags, rf_id id,
                                uint64_t argument, size_t body_len,
@@ -471,6 +507,9 @@ rf_status rf_reply(rf_peer *peer, rf_id id, size_t body_len, uint8_t flags,
     if (t->ended) {
         return RF_ERR_STATE;
     }
+    if (t->stopped) {
+        return RF_DROPPED;
+    }
     if (core_bytes_wait(peer)) {
         return RF_WOULD_BLOCK;
     }
@@ -489,6 +528,10 @@ rf_status rf_end(rf_peer *peer, rf_id id, uint8_t header[RF_HEADER_SIZE]) {
     }
     if (t->ended) {
         return RF_ERR_STATE;
+    }
+    if (t->stopped) {
+        t->ended = true;
+        return RF_DROPPED;
     }
     if (core_bytes_wait(peer)) {
         return RF_WOULD_BLOCK;
@@ -512,7 +555,8 @@ rf_status rf_refuse(rf_peer *peer, rf_id id, uint8_t end_flag, uint8_t header[RF
     if (t->ended || t->replies > 0) {
         return RF_ERR_STATE;
     }
-    if (t->marked || t->brought_on != peer->connection || peer->link != LINK_READY) {
+    if (t->marked || t->stopped || t->brought_on != peer->connection ||
+        peer->link != LINK_READY) {
         t->used = false;
         return RF_DROPPED;
     }
@@ -534,6 +578,9 @@ static rf_status again(rf_peer *peer, const rf_id *id, const taken **found) {
     *found = find_taken(peer, id);
     if (*found == NULL) {
         return RF_ERR_UNKNOWN_ID;
+    }
+    if ((*found)->stopped) {
+        return RF_ERR_STATE;
     }
     return peer->out_len > 0 ? RF_WOULD_BLOCK : RF_OK;
 }
@@ -908,6 +955,9 @@ rf_status rf_input(rf_peer *peer, const uint8_t *in, size_t len, uint64_t now, s
         peer->their_ping_ms = header.argument;
         *used = RF_HEADER_SIZE;
         return RF_OK;
+    }
+    if (header.kind == RF_STOP) {
+        return read_stop(peer, &header, used, event);
     }
     if (header.kind == RF_VALUE) {
         return read_value(peer, &header, in, len, used, event);

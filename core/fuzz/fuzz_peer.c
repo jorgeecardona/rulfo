@@ -72,6 +72,9 @@ typedef struct {
     size_t watch_events;       /* RF_EV_WATCH events so far */
     bool ready;                /* RF_EV_READY came on this connection, and no end of it */
     size_t refused[IDS];       /* refusals that the core made, seen in its output */
+    bool ended[IDS];           /* a known id whose end was made */
+    bool stopped[IDS];         /* a known id that got RF_EV_STOP */
+    size_t stops;              /* RF_EV_STOP events so far */
 } world;
 
 static rf_id id_of(uint8_t n) {
@@ -118,6 +121,17 @@ static void link_ended(world *w) {
 
 static bool holds_values(const world *w) {
     return (rf_capabilities(w->peer) & RF_CAP_VALUES) != 0;
+}
+
+/* Whether a STOP can go out now: on a connection that can be used, to a side that accepts it
+ * (rule 17). */
+static bool takes_stops(const world *w) {
+    return w->ready && (rf_capabilities(w->peer) & RF_CAP_STOP) != 0;
+}
+
+/* Whether a STOP for `n` must give RF_EV_STOP: the id was taken and has no end (rule 18). */
+static bool can_be_stopped(const world *w, uint8_t n) {
+    return n < IDS && w->known[n] && !w->ended[n] && !w->stopped[n];
 }
 
 static void check_event(world *w, const rf_event *e) {
@@ -196,17 +210,29 @@ static void check_event(world *w, const rf_event *e) {
             w->known[n] = true;
             w->marked[n] = (e->flags & RF_REQUEST_REPEAT) != 0;
             w->brought[n] = w->connection;
+            w->ended[n] = false;
+            w->stopped[n] = false;
         }
         REQUIRE(e->deadline > w->now);
         break;
     case RF_EV_REPEAT:
-        REQUIRE(n >= IDS || w->known[n]);
+        /* Rule 18: nothing is sent again for a stopped id, so the core does not ask. */
+        REQUIRE(n >= IDS || (w->known[n] && !w->stopped[n]));
         break;
     case RF_EV_FORGOT:
         if (n < IDS) {
-            REQUIRE(w->known[n]);
+            /* Rule 7: never while the handler runs, stopped or not. */
+            REQUIRE(w->known[n] && w->ended[n]);
             w->known[n] = false;
         }
+        break;
+    case RF_EV_STOP:
+        /* Once, and only for an id that was taken and has no end. */
+        REQUIRE(n >= IDS || can_be_stopped(w, n));
+        if (n < IDS) {
+            w->stopped[n] = true;
+        }
+        w->stops++;
         break;
     default:
         break;
@@ -279,6 +305,7 @@ static void check_output(world *w, size_t cap) {
             uint16_t capabilities = 0;
             REQUIRE(rf_preface_decode(w->sent, size, &capabilities) == RF_OK);
             REQUIRE(((capabilities & RF_CAP_VALUES) != 0) == w->holder);
+            REQUIRE((capabilities & RF_CAP_STOP) != 0);
             w->preface_sent = true;
         } else {
             rf_header header;
@@ -310,8 +337,8 @@ static void check_output(world *w, size_t cap) {
 static void frame_from(world *w, source *s) {
     uint8_t body[16] = {0};
     rf_frame frame = {0};
-    static const uint8_t kinds[] = {RF_REQUEST, RF_REPLY, RF_END,   RF_CLOCK,
-                                    RF_PING,    RF_WATCH, RF_VALUE, RF_UNWATCH};
+    static const uint8_t kinds[] = {RF_REQUEST, RF_REPLY, RF_END,     RF_CLOCK, RF_PING,
+                                    RF_WATCH,   RF_VALUE, RF_UNWATCH, RF_STOP};
     frame.kind = kinds[take(s) % sizeof kinds];
     frame.flags = (uint8_t)(take(s) % 4);
     frame.id = id_of((uint8_t)(take(s) % IDS));
@@ -325,7 +352,7 @@ static void frame_from(world *w, source *s) {
     if (frame.kind == RF_WATCH) {
         frame.key = (rf_bytes){.ptr = (const uint8_t *)"k", .len = 1};
     }
-    if (frame.kind == RF_WATCH || frame.kind == RF_UNWATCH) {
+    if (frame.kind == RF_WATCH || frame.kind == RF_UNWATCH || frame.kind == RF_STOP) {
         frame.flags = 0;
         frame.argument = 0;
     }
@@ -383,6 +410,10 @@ static void frame_from(world *w, source *s) {
     bool room = kept_watches(w) < WATCHES;
     size_t watch_events = w->watch_events;
     size_t refused = w->refused[watch];
+    /* A STOP that the core reads now: rule 18 says whether it gives an event. */
+    bool stops = frame.kind == RF_STOP && w->clean && w->ready && w->in_len == 0;
+    bool stoppable = can_be_stopped(w, watch);
+    size_t stop_events = w->stops;
     if (frame.kind == RF_REQUEST && frame.flags == 0) {
         w->unmarked[frame.id.bytes[0]]++;
     }
@@ -397,6 +428,12 @@ static void frame_from(world *w, source *s) {
         REQUIRE(w->in_len == 0);
         REQUIRE(w->values - values == (taken ? 1u : 0u));
         REQUIRE(w->ends - ended == (ends ? 1u : 0u)); /* rule 13 */
+    }
+    if (stops) {
+        read_input(w);
+        REQUIRE(w->in_len == 0);
+        REQUIRE(w->stops - stop_events == (stoppable ? 1u : 0u));
+        REQUIRE(!stoppable || w->stopped[watch]);
     }
     if (asks) {
         read_input(w);
@@ -592,6 +629,74 @@ static void call_unwatch(world *w, uint8_t n) {
     }
 }
 
+/* Rule 17: a STOP only on a connection that can be used, to a side that accepts it. With or
+ * without one the wait is over. */
+static void call_stop(world *w, uint8_t n) {
+    uint8_t header[RF_HEADER_SIZE];
+    memset(header, 0xAA, sizeof header);
+    rf_status status = rf_stop(w->peer, id_of(n), header);
+    rf_header read;
+    switch (status) {
+    case RF_OK:
+        REQUIRE(w->open[n] && takes_stops(w));
+        expect_header(w, header, RF_STOP, n, &read);
+        REQUIRE(read.flags == 0 && read.argument == 0 && read.key_len == 0 && read.body_len == 0);
+        w->open[n] = false;
+        break;
+    case RF_OFFLINE:
+        REQUIRE(w->open[n] && !takes_stops(w) && untouched(header));
+        w->open[n] = false;
+        break;
+    case RF_WOULD_BLOCK:
+        REQUIRE(w->open[n] && takes_stops(w) && untouched(header));
+        break;
+    default:
+        REQUIRE(status == RF_ERR_UNKNOWN_ID && !w->open[n] && untouched(header));
+        break;
+    }
+}
+
+static void call_reply(world *w, source *s, uint8_t n) {
+    uint8_t header[RF_HEADER_SIZE];
+    memset(header, 0xAA, sizeof header);
+    rf_status status = rf_reply(w->peer, id_of(n), take(s) % 80, take(s) % 3, header);
+    REQUIRE(w->known[n] || status == RF_ERR_UNKNOWN_ID);
+    if (w->known[n] && w->ended[n]) {
+        REQUIRE(status == RF_ERR_STATE);
+    } else if (w->known[n] && w->stopped[n]) {
+        /* Rule 18: no reply after the STOP. */
+        REQUIRE(status == RF_DROPPED && untouched(header));
+    } else {
+        REQUIRE(status != RF_DROPPED);
+    }
+}
+
+static void call_end(world *w, uint8_t n) {
+    uint8_t header[RF_HEADER_SIZE];
+    memset(header, 0xAA, sizeof header);
+    bool silent = w->known[n] && w->stopped[n] && !w->ended[n];
+    rf_status status = rf_end(w->peer, id_of(n), header);
+    REQUIRE(w->known[n] || status == RF_ERR_UNKNOWN_ID);
+    /* Rule 18: no end after the STOP. The request ends all the same. */
+    REQUIRE((status == RF_DROPPED) == silent);
+    REQUIRE(status == RF_OK || untouched(header) || status == RF_OFFLINE);
+    if (status == RF_OK || status == RF_OFFLINE || status == RF_DROPPED) {
+        REQUIRE(w->known[n] && !w->ended[n]);
+        w->ended[n] = true;
+    }
+}
+
+static void call_again(world *w, source *s, uint8_t n, bool end) {
+    uint8_t header[RF_HEADER_SIZE];
+    memset(header, 0xAA, sizeof header);
+    rf_status status = end ? rf_end_again(w->peer, id_of(n), header)
+                           : rf_reply_again(w->peer, id_of(n), take(s) % 4, take(s) % 80,
+                                            take(s) % 3, header);
+    /* Rule 18: nothing is sent again for a stopped id. */
+    REQUIRE(status != RF_OK || (w->known[n] && !w->stopped[n]));
+    REQUIRE(status == RF_OK || untouched(header));
+}
+
 static void call(world *w, source *s) {
     uint8_t header[RF_HEADER_SIZE];
     uint8_t op = (uint8_t)(take(s) % 20);
@@ -607,7 +712,7 @@ static void call(world *w, source *s) {
         break;
     case 2: { /* the greeting of the other side */
         uint8_t bytes[RF_PREFACE_SIZE + RF_HEADER_SIZE];
-        uint16_t offered = (uint16_t)(take(s) % 8);
+        uint16_t offered = (uint16_t)(take(s) % 16);
         rf_preface_encode(offered, bytes);
         rf_header clock = {.kind = RF_CLOCK, .argument = w->now};
         REQUIRE(rf_header_encode(&clock, 0, bytes + RF_PREFACE_SIZE) == RF_OK);
@@ -670,16 +775,12 @@ static void call(world *w, source *s) {
         }
         break;
     }
-    case 9: {
-        rf_status status = rf_reply(w->peer, id_of(n), take(s) % 80, take(s) % 3, header);
-        REQUIRE(w->known[n] || status == RF_ERR_UNKNOWN_ID);
+    case 9:
+        call_reply(w, s, n);
         break;
-    }
-    case 10: {
-        rf_status status = rf_end(w->peer, id_of(n), header);
-        REQUIRE(w->known[n] || status == RF_ERR_UNKNOWN_ID);
+    case 10:
+        call_end(w, n);
         break;
-    }
     case 11: {
         rf_status status = rf_refuse(w->peer, id_of(n), (uint8_t)(take(s) % 4), header);
         if (status == RF_OK || status == RF_DROPPED) {
@@ -688,12 +789,12 @@ static void call(world *w, source *s) {
         }
         /* A refusal is sent only for an unmarked copy, on the connection that brought it. */
         if (status == RF_OK) {
-            REQUIRE(!w->marked[n] && w->brought[n] == w->connection);
+            REQUIRE(!w->marked[n] && w->brought[n] == w->connection && !w->stopped[n]);
         }
         break;
     }
     case 12:
-        (void)rf_reply_again(w->peer, id_of(n), take(s) % 4, take(s) % 80, take(s) % 3, header);
+        call_again(w, s, n, false);
         break;
     case 13: {
         rf_status status = rf_abandon(w->peer, id_of(n));
@@ -713,9 +814,13 @@ static void call(world *w, source *s) {
     case 19:
         call_refuse(w, n);
         break;
-    default:
-        (void)rf_end_again(w->peer, id_of(n), header);
-        (void)rf_next_time(w->peer);
+    default: /* 15 */
+        if (take(s) % 2 != 0) {
+            call_stop(w, n);
+        } else {
+            call_again(w, s, n, true);
+            (void)rf_next_time(w->peer);
+        }
         break;
     }
 }
