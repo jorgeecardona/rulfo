@@ -159,6 +159,11 @@ rf_status rf_frame_encode(const rf_frame *frame, uint32_t max_length, uint8_t *o
  *      connection: requests expire there.
  *   5. On RF_EV_CLOSE, or when the transport ends: rf_disconnected. Read nothing more from it.
  *
+ * With the link check (ping_ms above 0), rf_poll gives RF_EV_CLOSE with RF_ERR_SILENT when the
+ * other side is silent. Every byte passed to rf_input counts as heard: call it again with the
+ * same bytes only after RF_WOULD_BLOCK or when new bytes follow them. A pause of the caller
+ * adds at most one step to the silence count, so call rf_poll at rf_next_time.
+ *
  * The core keeps no key and no body. A call that fails changes nothing.
  *
  * Frames must not interleave on the wire. Hold one write lock from the call that writes a header
@@ -177,7 +182,8 @@ typedef struct rf_peer rf_peer;
 
 typedef struct {
     uint32_t max_length;      /* largest key plus body accepted */
-    uint32_t max_out;         /* bytes of core-made frames that can wait, at least 72 */
+    uint32_t max_out;         /* bytes of core-made frames that can wait, at least 40, and 72
+                                 with the link check */
     uint32_t handshake_ms;    /* longest wait for the other CLOCK */
     uint32_t keep_ms;         /* how long an id is kept after its deadline, >= handshake_ms */
     uint32_t max_requests;    /* open requests this side can have */
@@ -188,7 +194,7 @@ typedef struct {
     uint32_t max_ids;
     uint32_t max_deadline_ms; /* a request with a deadline further away is refused */
     /* Link check (docs/operations.md): 0 disables it. When > 0, silent_ms must also be > 0. */
-    uint32_t ping_ms;         /* how often to send a PING; 0 means no link check */
+    uint32_t ping_ms;         /* how often to send a PING. 0, the default: no link check */
     uint32_t silent_ms;       /* silence limit; must be >= 1 when ping_ms > 0 */
 } rf_config;
 

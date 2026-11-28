@@ -853,8 +853,54 @@ static void test_link_check_full_buffer(void) {
         rf_poll(a.peer, 1000 + (uint64_t)(i + 1) * 250, &event);
         CHECK(event.kind == RF_EV_NONE);
     }
-    /* ping_queued=true kept a second PING out; rf_next_time is in the future, not now. */
+    /* The waiting PING kept a second one out; rf_next_time is in the future, not now. */
     CHECK(rf_next_time(a.peer) > 2000);
+    close_end(&a);
+    close_end(&b);
+}
+
+/* A PING that rf_output gives in several parts counts as taken: the next one is queued. */
+static void test_link_check_ping_in_parts(void) {
+    rf_config config = config_lc();
+    end a, b;
+    open_end(&a, &config);
+    open_end(&b, &config);
+    join_lc(&a, &b, 0);
+
+    rf_event event;
+    uint8_t out[RF_HEADER_SIZE];
+    for (uint64_t now = 250; now <= 1000; now += 250) {
+        rf_poll(a.peer, now, &event);
+    }
+    CHECK(rf_output(a.peer, out, 10) == 10);
+    CHECK(rf_output(a.peer, out, sizeof out) == RF_HEADER_SIZE - 10);
+    CHECK(rf_output(a.peer, out, sizeof out) == 0);
+    for (uint64_t now = 1250; now <= 2000; now += 250) {
+        rf_poll(a.peer, now, &event);
+    }
+    CHECK(rf_output(a.peer, out, sizeof out) == RF_HEADER_SIZE);
+    CHECK(out[4] == RF_PING);
+    close_end(&a);
+    close_end(&b);
+}
+
+/* The next PING is due by the clock, also when the caller calls late. */
+static void test_link_check_late_calls_keep_the_ping_time(void) {
+    rf_config config = config_lc();
+    end a, b;
+    open_end(&a, &config);
+    open_end(&b, &config);
+    join_lc(&a, &b, 0);
+
+    rf_event event;
+    uint8_t out[64];
+    rf_poll(a.peer, 999, &event);
+    CHECK(rf_output(a.peer, out, sizeof out) == 0);
+    CHECK(rf_next_time(a.peer) == 1000);
+    rf_poll(a.peer, 5000, &event); /* one late call: one step of silence, and a PING at once */
+    CHECK(event.kind == RF_EV_NONE);
+    CHECK(rf_output(a.peer, out, sizeof out) == RF_HEADER_SIZE);
+    CHECK(out[4] == RF_PING);
     close_end(&a);
     close_end(&b);
 }
@@ -904,6 +950,8 @@ int main(void) {
     test_link_check_ping_errors();
     test_link_check_ping_no_cap();
     test_link_check_full_buffer();
+    test_link_check_ping_in_parts();
+    test_link_check_late_calls_keep_the_ping_time();
     test_link_check_ping_ms_zero();
     puts("peer: all tests passed");
     return 0;

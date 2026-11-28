@@ -16,6 +16,8 @@
 
 #define IDS 4
 #define BUFFER 512
+#define PING_MS 8 /* with the link check: a step of 2 ms */
+#define SILENT_MS 20
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 
@@ -50,6 +52,9 @@ typedef struct {
     bool preface_sent;
     size_t unmarked[IDS]; /* unmarked requests received since the connect, less busy ends */
     bool clean; /* only a greeting and then whole well-formed frames since the connect */
+    bool link_check;  /* this peer was made with the link check */
+    bool linked;      /* the greeting of this connection offered it too */
+    uint64_t fed_at;  /* when bytes were last passed to rf_input */
 } world;
 
 static rf_id id_of(uint8_t n) {
@@ -107,6 +112,9 @@ static void read_input(world *w) {
         memcpy(in, w->in, w->in_len);
         size_t used = 0;
         rf_event event;
+        if (w->in_len > 0) {
+            w->fed_at = w->now;
+        }
         rf_status status = rf_input(w->peer, in, w->in_len, w->now, &used, &event);
         REQUIRE(used <= w->in_len);
         REQUIRE(status == RF_OK || used == 0);
@@ -161,6 +169,7 @@ static void check_output(world *w, size_t cap) {
         } else {
             rf_header header;
             REQUIRE(rf_header_decode(w->sent, size, 0, &header) == RF_OK);
+            REQUIRE(header.kind != RF_PING || w->link_check);
             if (header.kind != RF_CLOCK && header.kind != RF_PING) {
                 REQUIRE(header.kind == RF_END && header.flags == RF_END_BUSY);
                 uint8_t n = header.id.bytes[0];
@@ -178,7 +187,7 @@ static void check_output(world *w, size_t cap) {
 static void frame_from(world *w, source *s) {
     uint8_t body[16] = {0};
     rf_frame frame = {0};
-    frame.kind = (uint8_t)(1 + take(s) % 4);
+    frame.kind = (uint8_t)(1 + take(s) % 5);
     frame.flags = (uint8_t)(take(s) % 4);
     frame.id = id_of((uint8_t)(take(s) % IDS));
     frame.argument = take(s) % 2 ? take(s) % 4 : w->now + take(s);
@@ -194,16 +203,19 @@ static void frame_from(world *w, source *s) {
     } else if (frame.flags != 0) {
         frame.argument = 0;
     }
-    if (frame.kind == RF_CLOCK) {
+    if (frame.kind == RF_CLOCK || frame.kind == RF_PING) {
         frame.flags = 0;
         frame.id = id_of(0);
+    }
+    if (frame.kind == RF_PING) {
+        frame.argument = 1 + frame.argument % 16;
     }
     uint8_t out[128];
     size_t written = 0;
     if (rf_frame_encode(&frame, 64, out, sizeof out, &written) != RF_OK) {
         return;
     }
-    if (!w->greeted || frame.kind == RF_CLOCK) {
+    if (!w->greeted || frame.kind == RF_CLOCK || (frame.kind == RF_PING && !w->linked)) {
         w->clean = false;
     }
     /* In two pieces: the first can end inside the header, the key or the body. */
@@ -226,13 +238,28 @@ static void connect(world *w) {
     w->clean = true;
     w->sent_len = 0;
     w->preface_sent = false;
+    w->linked = false;
     memset(w->unmarked, 0, sizeof w->unmarked);
+}
+
+static void poll_all(world *w) {
+    rf_event event;
+    do {
+        rf_poll(w->peer, w->now, &event);
+        check_event(w, &event);
+        if (event.kind == RF_EV_CLOSE && event.status == RF_ERR_SILENT) {
+            /* Never within the silence time of the last byte. */
+            REQUIRE(w->link_check && w->now - w->fed_at > SILENT_MS);
+        }
+        if (event.kind == RF_EV_CLOSE) {
+            w->in_len = 0;
+        }
+    } while (event.kind != RF_EV_NONE);
 }
 
 static void call(world *w, source *s) {
     uint8_t header[RF_HEADER_SIZE];
-    rf_event event;
-    uint8_t op = (uint8_t)(take(s) % 15);
+    uint8_t op = (uint8_t)(take(s) % 16);
     uint8_t n = (uint8_t)(take(s) % IDS);
     switch (op) {
     case 0:
@@ -245,13 +272,19 @@ static void call(world *w, source *s) {
         break;
     case 2: { /* the greeting of the other side */
         uint8_t bytes[RF_PREFACE_SIZE + RF_HEADER_SIZE];
-        rf_preface_encode((uint16_t)(take(s) % 2), bytes);
+        uint16_t offered = (uint16_t)(take(s) % 4);
+        rf_preface_encode(offered, bytes);
         rf_header clock = {.kind = RF_CLOCK, .argument = w->now};
         REQUIRE(rf_header_encode(&clock, 0, bytes + RF_PREFACE_SIZE) == RF_OK);
         if (w->greeted || w->in_len > 0) {
             w->clean = false;
         }
-        w->greeted = put(w, bytes, sizeof bytes) || w->greeted;
+        if (put(w, bytes, sizeof bytes)) {
+            if (!w->greeted) {
+                w->linked = w->link_check && (offered & RF_CAP_LINK_CHECK) != 0;
+            }
+            w->greeted = true;
+        }
         read_input(w);
         break;
     }
@@ -277,14 +310,16 @@ static void call(world *w, source *s) {
         w->now += take(s) % 2 ? take(s) : (uint64_t)take(s) * 1000;
         break;
     case 7:
-        do {
-            rf_poll(w->peer, w->now, &event);
-            check_event(w, &event);
-            if (event.kind == RF_EV_CLOSE) {
-                w->in_len = 0;
-            }
-        } while (event.kind != RF_EV_NONE);
+        poll_all(w);
         break;
+    case 14: { /* time passes and the caller keeps polling: how silence is noticed */
+        uint8_t times = (uint8_t)(take(s) % 40);
+        for (uint8_t i = 0; i < times; i++) {
+            w->now += PING_MS / 4;
+            poll_all(w);
+        }
+        break;
+    }
     case 8: {
         rf_bytes key = {.ptr = (const uint8_t *)"k", .len = 1};
         uint64_t deadline = w->now + take(s) % 4;
@@ -343,7 +378,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     rf_config_default(&config);
     /* Small tables and buffers, so the full cases are reached often. */
     config.max_length = 64;
-    config.max_out = 72;
+    /* The first byte chooses a peer with or without the link check. */
+    source s = {.data = data, .len = size};
+    bool link_check = take(&s) % 2 != 0;
+    config.ping_ms = link_check ? PING_MS : 0;
+    config.silent_ms = SILENT_MS;
+    config.max_out = link_check ? 72 : 40;
     config.max_requests = 2;
     config.max_ids = 2;
     config.max_deadline_ms = 200;
@@ -352,9 +392,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     size_t memory_size = rf_peer_size(&config);
     void *memory = malloc(memory_size);
     REQUIRE(memory != NULL);
-    world w = {.now = 1000};
+    world w = {.now = 1000, .link_check = link_check};
     REQUIRE(rf_peer_init(memory, memory_size, &config, &w.peer) == RF_OK);
-    source s = {.data = data, .len = size};
     while (s.len > 0) {
         call(&w, &s);
     }

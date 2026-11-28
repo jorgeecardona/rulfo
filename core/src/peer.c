@@ -59,9 +59,8 @@ struct rf_peer {
     uint64_t silent_count;  /* accumulated silence in ms */
     uint64_t their_ping_ms; /* ping time from newest PING read */
     bool link_check;        /* both prefaces have RF_CAP_LINK_CHECK */
-    bool ping_queued;       /* a PING is in out[] and not yet taken */
-    size_t ping_at;         /* offset where the PING starts in out[] */
-    uint64_t since_ping_ms; /* ms since last PING was queued */
+    size_t ping_end;        /* bytes of out[] up to the end of a PING not yet taken, or 0 */
+    uint64_t ping_due_at;   /* clock time of the next PING */
 };
 
 static uint64_t add(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
@@ -138,9 +137,8 @@ static void reset_link(rf_peer *peer, link_state link) {
     peer->silent_count = 0;
     peer->their_ping_ms = 0;
     peer->link_check = false;
-    peer->ping_queued = false;
-    peer->ping_at = 0;
-    peer->since_ping_ms = 0;
+    peer->ping_end = 0;
+    peer->ping_due_at = 0;
 }
 
 void rf_connected(rf_peer *peer, uint64_t now) {
@@ -176,15 +174,7 @@ size_t rf_output(rf_peer *peer, uint8_t *out, size_t cap) {
         memcpy(out, peer->out, n);
         memmove(peer->out, peer->out + n, peer->out_len - n);
         peer->out_len -= n;
-        if (peer->ping_queued) {
-            if (peer->ping_at + RF_HEADER_SIZE <= n) {
-                peer->ping_queued = false;
-            } else if (peer->ping_at < n) {
-                peer->ping_at = 0;
-            } else {
-                peer->ping_at -= n;
-            }
-        }
+        peer->ping_end = n >= peer->ping_end ? 0 : peer->ping_end - n;
     }
     return n;
 }
@@ -535,6 +525,15 @@ rf_status rf_end_again(rf_peer *peer, rf_id id, uint8_t header[RF_HEADER_SIZE]) 
     return answer_header(peer, RF_END, 0, id, t->replies, 0, header);
 }
 
+/* At most one PING waits in out[]. Without room, rf_poll tries again. */
+static void queue_ping(rf_peer *peer, uint64_t now) {
+    rf_header ping = {.kind = RF_PING, .argument = peer->config.ping_ms};
+    if (peer->ping_end == 0 && queue(peer, &ping)) {
+        peer->ping_end = peer->out_len;
+        peer->ping_due_at = add(now, peer->config.ping_ms);
+    }
+}
+
 static rf_status read_preface(rf_peer *peer, const uint8_t *in, size_t len, uint64_t now,
                               size_t *used, rf_event *event) {
     uint16_t capabilities = 0;
@@ -556,13 +555,7 @@ static rf_status read_preface(rf_peer *peer, const uint8_t *in, size_t len, uint
     peer->last_now = now;
     peer->silent_count = 0;
     if (peer->link_check) {
-        rf_header ping = {.kind = RF_PING, .argument = peer->config.ping_ms};
-        if (!queue(peer, &ping)) {
-            return RF_WOULD_BLOCK;
-        }
-        peer->ping_queued = true;
-        peer->ping_at = peer->out_len - RF_HEADER_SIZE;
-        peer->since_ping_ms = 0;
+        queue_ping(peer, now); /* the first frame after the CLOCK; max_out has room for it */
     }
     *used = RF_PREFACE_SIZE;
     return RF_OK;
@@ -598,22 +591,7 @@ static void advance_count(rf_peer *peer, uint64_t now) {
         elapsed = step;
     }
     peer->silent_count = add(peer->silent_count, elapsed);
-    peer->since_ping_ms = add(peer->since_ping_ms, elapsed);
     peer->last_now = now;
-}
-
-static bool queue_ping(rf_peer *peer) {
-    if (peer->ping_queued) {
-        return true;
-    }
-    rf_header ping = {.kind = RF_PING, .argument = peer->config.ping_ms};
-    if (!queue(peer, &ping)) {
-        return false;
-    }
-    peer->ping_queued = true;
-    peer->ping_at = peer->out_len - RF_HEADER_SIZE;
-    peer->since_ping_ms = 0;
-    return true;
 }
 
 rf_status rf_input(rf_peer *peer, const uint8_t *in, size_t len, uint64_t now, size_t *used,
@@ -702,8 +680,8 @@ void rf_poll(rf_peer *peer, uint64_t now, rf_event *event) {
             (void)close_link(peer, RF_ERR_SILENT, event);
             return;
         }
-        if (peer->since_ping_ms >= peer->config.ping_ms) {
-            queue_ping(peer);
+        if (now >= peer->ping_due_at) {
+            queue_ping(peer, now);
         }
     }
     for (uint32_t i = 0; i < peer->config.max_requests; i++) {
@@ -746,10 +724,9 @@ uint64_t rf_next_time(const rf_peer *peer) {
         /* Wake at least once per step to advance the silence count. */
         next = earlier(next, add(peer->last_now, step_ms(peer)));
     }
-    if (peer->link_check && peer->link == LINK_READY &&
-        peer->since_ping_ms < peer->config.ping_ms) {
-        /* Wake when the next PING is due. */
-        next = earlier(next, add(peer->last_now, peer->config.ping_ms - peer->since_ping_ms));
+    if (peer->link_check && peer->link == LINK_READY && peer->ping_due_at > peer->last_now) {
+        /* Wake when the next PING is due. One that is overdue waits for the next step. */
+        next = earlier(next, peer->ping_due_at);
     }
     for (uint32_t i = 0; i < peer->config.max_requests; i++) {
         const request *r = &peer->requests[i];
