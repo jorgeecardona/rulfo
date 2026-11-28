@@ -141,8 +141,9 @@ The presence example prints:
 - While a second connection replaces the first of a name, the list can be without it for a moment.
 - Every client that can watch sees every name. Do not set a `presence_key` when names are secret.
 - The key is a normal key of the server's store. Do not `put` it yourself.
-- A list longer than `max_value` of the store (1 MiB) is not written. The server logs an error
-  and keeps the earlier value.
+- The store can refuse the list: it is longer than `max_value` (1 MiB, or `max_length` when that
+  is smaller), or the other values filled `max_bytes`. The server logs an error, keeps the
+  earlier value and writes the list again at the next connect or disconnect.
 
 ## One task for one of several workers
 

@@ -499,7 +499,7 @@ class Peer:
         stays open across reconnects until ``timeout``.
 
         Cancelling the call stops the wait and tells the other side, which cancels the handler.
-        The other side is not told without a connection, or when it runs rulfo 0.1.27 or
+        The other side is not told without a connection, or when it runs rulfo 0.1.26 or
         earlier: the request may then run to its end.
 
         Args:

@@ -8,7 +8,7 @@ import logging
 
 import pytest
 
-from rulfo import Peer, Server, Store, Watch
+from rulfo import Config, Peer, Server, Store, Watch
 from rulfo.testing import memory_pair
 from test_link_check import QUICK, Mutable
 from test_peer_asyncio import run, until
@@ -148,3 +148,25 @@ def test_more_names_than_a_value_takes_are_logged_and_the_server_goes_on(
 def test_an_empty_presence_key_is_refused() -> None:
     with pytest.raises(ValueError, match="key"):
         Server(presence_key="")
+
+
+def test_the_store_that_the_server_makes_fits_a_small_max_length() -> None:
+    server = Server(config=Config(max_length=64 * 1024), presence_key=KEY)
+    assert server.store is not None
+    assert server.store.max_value == 64 * 1024
+
+
+def test_many_parties_that_leave_at_once_write_the_list_once() -> None:
+    async def test() -> None:
+        server = Server(presence_key=KEY)
+        async with network(server) as net:
+            for number in range(5):
+                await net.join(server, f"p{number}", net.peer(Peer()))
+            await until(lambda: len(listed(server)) == 5)
+            assert server.store is not None
+            before = server.store.version
+            await server.aclose()
+            await until(lambda: listed(server) == [])
+            assert server.store.version == before + 1
+
+    run(test)

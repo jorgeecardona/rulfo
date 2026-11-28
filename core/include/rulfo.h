@@ -371,7 +371,8 @@ rf_status rf_end(rf_peer *peer, rf_id id, uint8_t header[RF_HEADER_SIZE]);
  * reply. The core forgets the id.
  * RF_OK: send the header.
  * RF_DROPPED: send nothing. The copy was marked as sent again, or the connection that brought
- * it has ended (rule 11), or the request was stopped.
+ * it has ended (rule 11). Also after RF_EV_STOP: then the core does not forget the id. It ends
+ * the request and keeps the id, as rf_end does (rule 18).
  * RF_ERR_UNKNOWN_ID, RF_ERR_STATE after a reply or the end, RF_ERR_FLAGS, RF_WOULD_BLOCK. */
 rf_status rf_refuse(rf_peer *peer, rf_id id, uint8_t end_flag, uint8_t header[RF_HEADER_SIZE]);
 

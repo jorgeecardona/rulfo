@@ -124,7 +124,7 @@ It does not replay:
 - a copy or a STOP read from a closed connection: one `rf_peer` has one connection at a time.
   So the replay has no copy that is read after the STOP of its id;
 - a replier without the stop bit: the C core always has it. `tests/test_stop.py` and
-  `core/tests/test_stop.c` cover a peer of 0.1.27;
+  `core/tests/test_stop.c` cover a peer of 0.1.26;
 - a deadline that passes on one side only: the test uses one clock;
 - calls that the model never makes, and frames that arrive in pieces. The C tests, the fuzz
   targets in `core/` and `tests/test_peer_state*.py` cover these.

@@ -58,6 +58,7 @@ class _Taken:
     deadline: int
     replies: list[tuple[int, bytes]] | None
     size: int = 0
+    stopped: bool = False  # a STOP was read: the core keeps the id also after a refusal
 
 
 def _fail(status: int) -> Exception:
@@ -218,7 +219,7 @@ class PeerState:
         """Whether the other side takes a STOP: its preface has the stop bit.
 
         False without a connection, before the other side's first bytes arrived, and with
-        rulfo 0.1.27 or earlier on the other side.
+        rulfo 0.1.26 or earlier on the other side.
         """
         return bool(lib.rf_capabilities(self._peer) & lib.RF_CAP_STOP)
 
@@ -450,6 +451,7 @@ class PeerState:
         """Refuses a received request before its first reply, instead of running it.
 
         The refusal is not sent for a request that was sent again, or whose connection ended.
+        After ``StopReceived`` it is not sent either, and the id stays kept.
 
         Raises:
             CallError: The id is not known, or a reply or the end was sent.
@@ -459,7 +461,11 @@ class PeerState:
         status = self._write(lambda header: lib.rf_refuse(self._peer, ident[0], flag, header))
         if status not in (lib.RF_OK, lib.RF_DROPPED):
             raise _fail(status)
-        self._drop_taken(request_id)
+        taken = self._taken.get(request_id)
+        if taken is not None and taken.stopped:
+            self._unstore(taken)
+        else:
+            self._drop_taken(request_id)
 
     def watch(self, watch_id: bytes, key: str) -> None:
         """Starts a watch of ``key``. Its values come later as ``ValueReceived``.
@@ -722,6 +728,7 @@ class PeerState:
         """The requester stopped waiting: nothing is sent again for the id (rule 18)."""
         taken = self._taken.get(request_id)
         if taken is not None:
+            taken.stopped = True
             self._unstore(taken)
         events.append(StopReceived(request_id))
 

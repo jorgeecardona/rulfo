@@ -72,7 +72,7 @@ default. A longer frame is a protocol error.
 | `0x06` | STOP | requester | no | `0` | none |
 
 The id of STOP is the id of the request that the requester no longer waits for. A requester
-sends a STOP only after it read a preface with bit 3. A peer of 0.1.27 or older has no bit 3 and
+sends a STOP only after it read a preface with bit 3. A peer of 0.1.26 or older has no bit 3 and
 closes the connection on kind `0x06`, so it never gets one.
 
 Kinds `0x10` to `0x3F` are reserved for the operations that are not designed yet. Every other

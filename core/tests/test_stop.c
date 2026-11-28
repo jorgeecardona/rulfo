@@ -3,7 +3,7 @@
 
 #include <stdbool.h>
 
-#define OLD_PEER (RF_CAP_DROPS_REPEATS | RF_CAP_LINK_CHECK | RF_CAP_VALUES) /* rulfo 0.1.27 */
+#define OLD_PEER (RF_CAP_DROPS_REPEATS | RF_CAP_LINK_CHECK | RF_CAP_VALUES) /* rulfo 0.1.26 */
 #define NEW_PEER (RF_CAP_DROPS_REPEATS | RF_CAP_STOP)
 
 /* One rf_peer joined to a side that the test plays with the codec. */
@@ -356,7 +356,13 @@ static void test_a_stopped_request_that_is_refused(void) {
     /* A refusal says that the request did not run. Nobody waits for it: it is not sent. */
     CHECK(rf_refuse(s.a.peer, id_of(1), RF_END_BUSY, header) == RF_DROPPED);
     CHECK(untouched(header));
-    CHECK(rf_end(s.a.peer, id_of(1), header) == RF_ERR_UNKNOWN_ID);
+    /* Rule 18: the request ends and the id is kept. A later copy does not run. */
+    CHECK(rf_end(s.a.peer, id_of(1), header) == RF_ERR_STATE);
+    greet(&s, 3, NEW_PEER);
+    CHECK(feed(&s, RF_REQUEST, RF_REQUEST_REPEAT, 1, 100, "op", 4) == RF_NEED_MORE);
+    CHECK(s.event.kind == RF_EV_NONE);
+    rf_poll(s.a.peer, 100 + 60000, &s.event);
+    CHECK(s.event.kind == RF_EV_FORGOT && s.event.id.bytes[15] == 1);
     close_end(&s.a);
 }
 

@@ -12,6 +12,7 @@ import pytest
 
 from links import ID, Link, frames
 from rulfo import (
+    Busy,
     CallError,
     Config,
     Ended,
@@ -116,13 +117,13 @@ def test_without_stop_nothing_is_sent() -> None:
 
 
 def without_the_stop_bit(data: bytes) -> bytes:
-    """``data`` as rulfo 0.1.27 sends it: a preface without the stop bit."""
+    """``data`` as rulfo 0.1.26 sends it: a preface without the stop bit."""
     assert data.startswith(b"RULF")
     assert data[6] & STOP_BIT
     return data[:6] + bytes([data[6] & ~STOP_BIT]) + data[7:]
 
 
-def test_a_peer_of_0_1_27_gets_no_stop_and_nothing_else_that_is_new() -> None:
+def test_a_peer_of_0_1_26_gets_no_stop_and_nothing_else_that_is_new() -> None:
     link = Link.with_config(NO_PING)
     link.requester.connected(0)
     link.replier.connected(0)
@@ -219,6 +220,46 @@ def test_a_copy_after_the_stop_does_not_run_and_gets_nothing() -> None:
     assert link.requester.poll(1000) == [Ended(ID, Outcome.EXPIRED, 0)]
 
 
+def test_a_refusal_after_the_stop_keeps_the_id() -> None:
+    link = Link.with_config(NO_PING)
+    link.connect()
+    link.request(deadline=1000)
+    link.requester.abandon(ID, stop=True)
+    link.pump()
+    link.replier.refuse(ID)
+    assert link.replier.data_to_send() == b""
+    assert not link.replier.idle
+    link.disconnect()
+
+    link.requester = PeerState(NO_PING)  # another process, with the same id
+    link.ran.clear()
+    link.connect()
+    link.requester.request(ID, "op", b"ask", 1000, 0, sent_before=True)
+    link.pump()
+    assert not any(isinstance(event, RequestReceived) for event in link.ran)
+    link.replier.poll(1000 + 60_000)
+    assert link.replier.idle
+
+
+def test_a_handler_that_says_busy_after_the_stop_does_not_run_again() -> None:
+    async def busy(request: Request) -> None:
+        try:
+            await asyncio.sleep(LONG)
+        except asyncio.CancelledError:
+            raise Busy from None
+
+    async def test() -> None:
+        async with wired({"busy": busy}) as wire:
+            asking = asyncio.create_task(wire.client.request("busy", timeout=LONG))
+            await soon(lambda: wire.server.running == 1)
+            asking.cancel()
+            await asyncio.gather(asking, return_exceptions=True)
+            await soon(lambda: not wire.server.running)
+            assert not wire.server.idle  # the id is kept (rule 18)
+
+    run(test)
+
+
 # --- Peer --------------------------------------------------------------------
 
 
@@ -232,6 +273,7 @@ def test_cancelling_a_request_cancels_its_handler() -> None:
             with pytest.raises(asyncio.CancelledError):
                 await asking
             await soon(lambda: gate.cancelled and not wire.server.running)
+            assert not wire.server._handling  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
             assert wire.client.idle
             assert not wire.server.idle  # the id is kept (rule 7)
 

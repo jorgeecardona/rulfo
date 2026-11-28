@@ -89,7 +89,7 @@ A STOP stops nothing in these cases, and the handler then runs to its end or to 
 
 - The requester has no connection when it stops waiting, or the handshake is not done. No STOP
   is sent, also not on a later connection.
-- The replier has no stop bit: rulfo 0.1.27 and older.
+- The replier has no stop bit: rulfo 0.1.26 and older.
 - The connection ends before the replier reads the STOP.
 - The replier reads the STOP before the copy. One `rf_peer` reads one connection at a time, so
   this needs a replier that reads a closed connection after a newer one.

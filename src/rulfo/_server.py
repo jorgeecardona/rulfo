@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -63,7 +64,8 @@ class Server:
     ) -> None:
         self.config = config or Config()
         if presence_key is not None and store is None:
-            store = Store()
+            largest = Store().max_value
+            store = Store(max_value=min(largest, self.config.max_length))
         if store is not None and store.max_value > self.config.max_length:
             msg = f"max_value of the store ({store.max_value}) is above max_length"
             raise ValueError(msg)
@@ -75,6 +77,7 @@ class Server:
         self._offered: dict[str, str] = {}  # for each key: who request_one offered to last
         self._presence_key = presence_key
         self._announced = b"[]"
+        self._announcing = False  # _announce is due on the loop
         if presence_key is not None and store is not None:
             store.put(presence_key, self._announced)
 
@@ -195,7 +198,10 @@ class Server:
                 busy = True
             elif result.outcome is not Outcome.UNROUTABLE:
                 return result
-        return Result(Outcome.BUSY if busy else Outcome.UNROUTABLE, ())
+        if busy:
+            return Result(Outcome.BUSY, ())
+        self._offered.pop(key, None)  # no turn to remember for a key that nothing handles
+        return Result(Outcome.UNROUTABLE, ())
 
     def _in_turn(self, key: str, names: Sequence[str]) -> list[str]:
         """``names`` without repeats, starting after the one offered to last for ``key``."""
@@ -340,12 +346,22 @@ class Server:
                 name=name,
                 store=self._store,
             )
-            peer._connection_changed = self._announce  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
+            peer._connection_changed = self._changed_connection  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
             party = self._parties[name] = _Party(peer)
         return party
 
+    def _changed_connection(self) -> None:
+        """Calls ``_announce`` once for all connections that change in one turn of the loop.
+
+        One call for each of them would take time with the square of their number.
+        """
+        if self._presence_key is not None and not self._announcing:
+            self._announcing = True
+            asyncio.get_running_loop().call_soon(self._announce)
+
     def _announce(self) -> None:
         """Puts the names with a connection under ``presence_key``, when they changed."""
+        self._announcing = False
         if self._presence_key is None or self._store is None:
             return
         names = json.dumps(self.connected).encode()
@@ -353,7 +369,7 @@ class Server:
             return
         try:
             self._store.put(self._presence_key, names)
-        except ValueError:  # more names than the store takes in one value
+        except ValueError:  # the list is above max_value, or the store is full
             _log.exception("the names under %r are out of date", self._presence_key)
             return
         self._announced = names

@@ -785,7 +785,13 @@ static void call(world *w, source *s) {
         rf_status status = rf_refuse(w->peer, id_of(n), (uint8_t)(take(s) % 4), header);
         if (status == RF_OK || status == RF_DROPPED) {
             REQUIRE(w->known[n]);
-            w->known[n] = false;
+            if (w->stopped[n]) {
+                /* Rule 18: a stopped id is kept. */
+                REQUIRE(status == RF_DROPPED && !w->ended[n]);
+                w->ended[n] = true;
+            } else {
+                w->known[n] = false;
+            }
         }
         /* A refusal is sent only for an unmarked copy, on the connection that brought it. */
         if (status == RF_OK) {

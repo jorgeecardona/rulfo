@@ -555,8 +555,12 @@ rf_status rf_refuse(rf_peer *peer, rf_id id, uint8_t end_flag, uint8_t header[RF
     if (t->ended || t->replies > 0) {
         return RF_ERR_STATE;
     }
-    if (t->marked || t->stopped || t->brought_on != peer->connection ||
-        peer->link != LINK_READY) {
+    if (t->stopped) {
+        /* Rule 18: nothing is sent and the id is kept, so a later copy does not run. */
+        t->ended = true;
+        return RF_DROPPED;
+    }
+    if (t->marked || t->brought_on != peer->connection || peer->link != LINK_READY) {
         t->used = false;
         return RF_DROPPED;
     }

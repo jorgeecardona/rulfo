@@ -64,20 +64,28 @@ def expected(behaviors: tuple[str, ...]) -> tuple[Outcome, int | None]:
     return (Outcome.BUSY if "busy" in behaviors else Outcome.UNROUTABLE), None
 
 
+async def check_mix(behaviors: tuple[str, ...]) -> None:
+    server = Server()
+    async with network(server) as net:
+        workers = await hire(net, server, *behaviors)
+        outcome, runner = expected(behaviors)
+        # Only a task that nobody finishes waits for its deadline: the others get a long one,
+        # so a slow machine changes no outcome.
+        timeout = 2 if outcome is Outcome.EXPIRED else 600
+        result = await server.request_one(names(workers), KEY, timeout=timeout)
+        assert result.outcome is outcome, behaviors
+        ran = [w.ran for w in workers]
+        assert ran == [int(i == runner) for i in range(len(workers))], behaviors
+        if outcome is Outcome.COMPLETED:
+            assert body(result) == f"w{runner}".encode(), behaviors
+
+
 @pytest.mark.parametrize("count", [1, 2, 3])
 def test_every_mix_of_workers_runs_the_task_at_most_once(count: int) -> None:
     async def test() -> None:
-        for behaviors in itertools.product(BEHAVIORS, repeat=count):
-            server = Server()
-            async with network(server) as net:
-                workers = await hire(net, server, *behaviors)
-                result = await server.request_one(names(workers), KEY, timeout=0.1)
-                outcome, runner = expected(behaviors)
-                assert result.outcome is outcome, behaviors
-                ran = [w.ran for w in workers]
-                assert ran == [int(i == runner) for i in range(count)], behaviors
-                if outcome is Outcome.COMPLETED:
-                    assert body(result) == f"w{runner}".encode(), behaviors
+        # All mixes at once: they wait for their deadlines together.
+        mixes = itertools.product(BEHAVIORS, repeat=count)
+        await asyncio.gather(*(check_mix(behaviors) for behaviors in mixes))
 
     run(test)
 
@@ -187,7 +195,7 @@ def test_a_worker_that_leaves_during_its_task_gets_no_successor() -> None:
             first, second = Worker("w0", "hangs"), Worker("w1", "runs")
             connection = await net.join(server, "w0", net.peer(first.peer))
             await net.join(server, "w1", net.peer(second.peer))
-            call = asyncio.create_task(server.request_one(["w0", "w1"], KEY, timeout=0.3))
+            call = asyncio.create_task(server.request_one(["w0", "w1"], KEY, timeout=1))
             await until(lambda: first.ran == 1)
             await connection.end()
             assert (await call).outcome is Outcome.EXPIRED
@@ -247,5 +255,18 @@ def test_aclose_ends_the_call_and_offers_to_no_other_worker() -> None:
             assert workers[1].asked == 0
             with pytest.raises(PeerClosed):
                 await server.request_one(names(workers), KEY, timeout=1)
+
+    run(test)
+
+
+def test_keys_that_nothing_handles_leave_nothing_behind() -> None:
+    async def test() -> None:
+        server = Server()
+        async with network(server) as net:
+            await hire(net, server, "runs")
+            for key in ("a", "b", "c"):
+                result = await server.request_one(["w0"], key, timeout=600)
+                assert result.outcome is Outcome.UNROUTABLE
+            assert not server._offered  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
 
     run(test)
