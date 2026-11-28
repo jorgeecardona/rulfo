@@ -29,8 +29,9 @@ class Config:
             times the other side's ``ping`` when that is longer. Not used when ``ping`` is 0.
         stream_queue: Replies of one ``Peer.stream`` that wait for the program, before the
             ``Peer`` stops reading.
-        stream_stall: Longest time a full ``Peer.stream`` waits for the program to take a
-            reply. With the link check it is at most half of ``silence``.
+        stream_stall: Longest time the ``Peer`` stops reading for a full ``Peer.stream``. A
+            program that does not keep up gets ``StreamStalled``. With the link check it is at
+            most half of ``silence``.
     """
 
     max_length: int = 16 * _MIB
@@ -147,7 +148,7 @@ class Silent(ProtocolError):  # noqa: N818
 
 
 class StreamStalled(RulfoError):  # noqa: N818
-    """The program took no reply of a full ``Peer.stream`` in time. The request was dropped."""
+    """The program did not keep up with a full ``Peer.stream``. The request was dropped."""
 
 
 class CallError(RulfoError):

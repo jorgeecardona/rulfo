@@ -14,6 +14,7 @@ from rulfo import (
     PeerClosed,
     Request,
     Server,
+    Stream,
     StreamStalled,
 )
 from rulfo.testing import memory_pair
@@ -87,6 +88,28 @@ def test_a_slow_program_gets_the_many_replies_of_one_read() -> None:
                     got.append(number(reply.body))
                     await asyncio.sleep(0.01)
             assert got == list(range(60))
+
+    run(test)
+
+
+def test_a_program_that_falls_further_behind_gets_stalled() -> None:
+    async def endless(request: Request) -> None:
+        while True:
+            await request.reply(bytes(1000))
+
+    async def take(replies: Stream, peer: Peer, held: list[int]) -> None:
+        async for _ in replies:
+            held.append(waiting(peer))
+            await asyncio.sleep(0.02)  # 5 replies in a stall time, and a read brings 60
+
+    async def test() -> None:
+        async with wired({"endless": endless}, client=SMALL, server=SMALL) as wire:
+            held: list[int] = []
+            async with wire.client.stream("endless", timeout=8) as replies:
+                with pytest.raises(StreamStalled):
+                    await take(replies, wire.client, held)
+            assert max(held) <= 2 + 2 * 66  # the queue, and two reads of 64 KiB
+            assert wire.client.idle
 
     run(test)
 

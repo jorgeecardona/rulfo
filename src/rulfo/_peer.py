@@ -101,6 +101,7 @@ class _Pending:
     stream: bool = False
     arrived: asyncio.Event = field(default_factory=asyncio.Event)  # a Stream looks again
     taken: int = 0  # replies that the Stream gave to the program
+    behind: int | None = None  # replies that waited when a wait for room ran out
     stalled: bool = False
     left: bool = False  # the block of the Stream ended
 
@@ -109,8 +110,8 @@ class Stream:
     """The replies of one request, one at a time as they arrive. Made by ``Peer.stream``.
 
     Iterate over it with ``async for``. The loop ends when the request has its outcome and
-    every reply was given. Iterating raises ``StreamStalled`` when the program took no reply
-    for too long while the queue was full, and ``PeerClosed`` after ``aclose``.
+    every reply was given. Iterating raises ``StreamStalled`` when the program did not keep up
+    with a full queue, and ``PeerClosed`` after ``aclose``.
     """
 
     def __init__(self, pending: _Pending, taken: Callable[[], None]) -> None:
@@ -132,7 +133,7 @@ class Stream:
         pending = self._pending
         while True:
             if pending.stalled:
-                msg = "the replies were not taken in time: the request was dropped"
+                msg = "the replies were not taken fast enough: the request was dropped"
                 raise StreamStalled(msg)
             if pending.left:
                 msg = "the block of this stream has ended"
@@ -420,11 +421,12 @@ class Peer:
         block sends the request; the ``Stream`` has the outcome after the loop. Leaving the
         block earlier drops the request: the other side is not told, and may run it to its end.
 
-        At most ``Config.stream_queue`` replies wait, plus those of one read from the
-        transport. While a queue is full, this ``Peer`` reads nothing, so every other request
-        of it waits too. A program that takes no reply for ``Config.stream_stall`` seconds (at
-        most half of ``silence`` with the link check) gets ``StreamStalled``. Do not wait inside
-        the loop for another request of this ``Peer`` while the queue can be full.
+        While ``Config.stream_queue`` replies or more wait, this ``Peer`` reads nothing, so
+        every other request of it waits too. The program has to take the replies of one read
+        in each ``Config.stream_stall`` seconds (at most half of ``silence`` with the link
+        check). One that takes none, or falls further behind, gets ``StreamStalled``. So at
+        most ``stream_queue`` replies wait, plus those of two reads from the transport. Do not
+        wait inside the loop for another request of this ``Peer``.
 
         Args:
             key: Which handler runs it.
@@ -626,7 +628,9 @@ class Peer:
         """Waits, before the next read, while the queue of a stream is full.
 
         One wait is at most the stall time, so that the link check still hears the other side.
-        A stream of which no reply was taken in that time is dropped.
+        A wait that runs out lets one more read happen for a stream whose program took replies.
+        The stream is dropped when no reply was taken, or when as many replies wait as at the
+        last wait that ran out: its program does not keep up, and its queue would grow.
         """
         full = self._full()
         if not full:
@@ -641,10 +645,17 @@ class Peer:
                     await self._changed.wait()
         except TimeoutError:
             for request_id, pending in self._full():
-                if pending.taken == before[request_id]:
+                waiting, earlier = len(pending.replies), pending.behind
+                grows = earlier is not None and waiting >= earlier
+                if pending.taken == before[request_id] or grows:
                     pending.stalled = True
                     pending.replies.clear()
                     self._leave(request_id, pending)
+                else:
+                    pending.behind = waiting
+        else:  # every stream has room again: its program caught up
+            for pending in self._pending.values():
+                pending.behind = None
 
     async def _write(self, link: _Link) -> None:
         while True:

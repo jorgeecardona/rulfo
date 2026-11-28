@@ -56,11 +56,13 @@ outcome: completed
   it: a loop over a request that expired ends like any other loop, with fewer replies.
 - Leaving the block earlier drops the request. The other side is not told, and may run it to
   its end.
-- Up to `stream_queue` replies wait, plus those of one read from the transport. While the queue is
-  full, the `Peer` reads nothing: every other request of this `Peer` waits too.
-- A program that takes no reply for `stream_stall` seconds, while the queue is full, gets
-  `StreamStalled`, and the request is dropped. With the link check this time is at most half of
-  `silence`.
+- While `stream_queue` replies or more wait, the `Peer` reads nothing: every other request of
+  this `Peer` waits too, for as long as the program is behind.
+- The program has to take the replies of one read from the transport (up to 64 KiB with
+  `StreamTransport`) in each `stream_stall` seconds. One that takes none, or falls further behind,
+  gets `StreamStalled`, and the request is dropped. With the link check this time is at most half
+  of `silence`.
+- So at most `stream_queue` replies wait, plus those of two reads.
 - Do not wait inside the loop for another request of the same `Peer`: while the queue is full, its
   replies are not read, and the stream stalls.
 - `Server.stream(name, ...)` does the same for one client.
@@ -175,7 +177,7 @@ happens on the current connection: both sides need `ping` above 0. See the
 | `replay_bytes_per_request` | 1 MiB | the replies of that request are not stored |
 | `replay_bytes` | 16 MiB | the replies of the request that goes over are not stored |
 | `stream_queue` | 16 | a `stream` reads nothing more until the program takes a reply |
-| `stream_stall` | 5 s | a `stream` whose full queue is not read raises `StreamStalled` |
+| `stream_stall` | 5 s | a `stream` whose program does not keep up raises `StreamStalled` |
 | `keep` | 60 s | how long an id is kept after its deadline |
 | `handshake` | 5 s | a connection that is not ready by then raises `ProtocolError` |
 | `ping` | 10 s | send a PING every this many seconds; 0 disables link checking |
@@ -192,8 +194,8 @@ A request whose replies are not stored ends `expired` if a reconnect loses one o
 ## Memory
 
 - Requester: the key and body of each open request, and all replies of a `request` until its
-  outcome. `stream` keeps `stream_queue` replies, plus those of one read from the transport. A
-  program that takes replies slowly adds one such read in each `stream_stall`.
+  outcome. `stream` keeps `stream_queue` replies, plus those of up to two reads from the
+  transport.
 - Replier: stored replies, up to `replay_bytes`, until the deadline of their request.
 - Unsent bytes: a connection whose other side stops reading ends with `rulfo.Overloaded`. The
   limit is four times `send_buffer`, plus `max_length`, `replay_bytes` and the open requests:
