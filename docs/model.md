@@ -1,10 +1,12 @@
 # Model
 
-This page says what the model of `request` proves and what it does not. The model is
-`models/request_reply.py`, written with [musil](https://pypi.org/project/musil/). The rules it
-checks are in [Operations](operations.md).
+This page says what each model proves and what it does not. The models are in `models/`, written
+with [musil](https://pypi.org/project/musil/). The rules they check are in
+[Operations](operations.md).
 
-## Run it
+## request
+
+### Run it
 
 ```bash
 uv run python models/request_reply.py
@@ -14,7 +16,7 @@ uv run python models/request_reply.py
 uv run pytest -q
 ```
 
-## What it checks
+### What it checks
 
 The model has one request, 0 to 2 repliers and a deadline. Its faults are a handler that never
 ends, one replier crash, one connection drop (up to 2 in the tests) and refusals (1 by default).
@@ -57,7 +59,7 @@ The tests also show that these states can happen:
 They show that one state cannot happen: `completed` after a retry when one of two repliers already
 ran the request.
 
-## The C core
+### The C core
 
 `tests/test_conformance.py` takes 12000 random runs of the model and makes the same calls on
 `PeerState`, the Python layer over the C core. After every step the two agree on the outcome, the
@@ -71,7 +73,7 @@ It does not replay:
 - calls that the model never makes, and frames that arrive in pieces. The C tests, the fuzz
   targets in `core/` and `tests/test_peer_state*.py` cover these.
 
-## What it does not prove
+### What it does not prove
 
 - A requester that stops waiting (rule 15). It sends nothing, so the repliers behave as in a
   run where it keeps waiting.
@@ -94,3 +96,62 @@ It does not replay:
   each kind.
 - The bytes. The model has frames, not the header in [Wire format](wire-format.md).
 - The C code in `core/`, beyond the runs in [The C core](#the-c-core).
+
+## link check
+
+The model is `models/link_check.py`. It checks the [link check rules](operations.md#link-check).
+The link check is not built: no code in `src/` or `core/` follows these rules yet.
+
+### Run it
+
+```bash
+uv run python models/link_check.py
+```
+
+```bash
+uv run pytest -q tests/test_link_check_model.py
+```
+
+### What it checks
+
+The model has two sides and one connection. Time is a tick. Reading, sending a due PING and
+closing a silent connection happen before the next tick, in any order. One tick is one step of
+rule 6.
+
+Its faults are one crash, one cut (nothing arrives any more), up to 3 pauses (a side does not run
+for any number of ticks) and one large frame in each run. The settings are small: a ping time of
+1 to 3 ticks, a silence time of 2 to 9. The largest run has about 44000 states.
+
+| Property | Statement | Fails without |
+|---|---|---|
+| No false report | A side reports silence only after a cut, or after the other side crashed, or paused for longer than its ping time between two of its PINGs. | the regular PING (rule 2), counting every byte (3), the other ping time in the limit (4), a pause that adds one step (6) |
+| Not early | A side reports silence only after it ran without a byte for longer than its limit, less one tick for each of its pauses. | closing only above the limit (5), a pause that adds one step (6) |
+| Not late | A side that ran without a byte for longer than its limit and one tick is not still waiting. | ignoring what the side sends (3) |
+| Old peers | Without the bit in both prefaces there is no PING and no report. | checking the bit (1) |
+| One PING | No direction holds two PINGs that were not read. | queuing one PING at a time (8) |
+
+Without pauses, "Not early" says the same as the condition of rule 5. It finds only a check that
+closes one tick early.
+
+Two more checks:
+
+- After a crash or a cut, each side that is alive ends the connection. This assumes that time
+  passes and that a running side reads, sends and checks. It fails without the check (rule 5).
+- With a limit of 1 ping time of the other side, a side can report another side that paused for
+  less than its ping time. With 3 it cannot (rule 4).
+
+The tests also show that these states can happen: a report after a cut, after a crash, and about a
+side that did not run for long, and two sides that stop together and both go on.
+
+### What it does not prove
+
+- Real times. A network that delays a PING for longer than the limit gives a report. The model
+  delays a PING only behind a large frame and during a pause.
+- More than 3 pauses. Each pause adds one step to the count, so many pauses with no read between
+  them can give a report.
+- Two clocks that run at different speeds.
+- A reconnect. Rule 7 (open requests are sent again) is not in this model.
+- The CLOCK frame. The model starts with the first PING of each side already sent.
+- Rule 8 as the code will do it. In the model a PING waits until the other side reads it. In the
+  code it waits until the transport took it.
+- The bytes, and the C and Python code.

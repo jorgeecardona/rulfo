@@ -1,7 +1,8 @@
 # Wire format
 
 This page defines the bytes two rulfo peers exchange. Version 1. It covers the `request`
-operation only (see [Operations](operations.md)).
+operation and the PING of the link check (see [Operations](operations.md)). PING and capability
+bit 1 are designed and not built: no released version sends them.
 
 ## Transport
 
@@ -26,7 +27,8 @@ Each side sends 8 bytes once, before any frame.
 | Capability bit | Meaning |
 |---|---|
 | 0 | this peer drops repeated request ids |
-| 1 to 15 | not assigned |
+| 1 | this peer sends PING frames and accepts them ([link check](operations.md#link-check)) |
+| 2 to 15 | not assigned |
 
 A peer that reads a wrong magic, a version it does not implement or a non-zero reserved byte
 closes the connection.
@@ -52,9 +54,8 @@ A frame is a 32-byte header, then the key, then the body.
 | 8 | 16 | id | the request id |
 | 24 | 8 | argument | per kind |
 
-The key is UTF-8. The body is opaque bytes. END and CLOCK have no body. The id of CLOCK is 16
-zero bytes. The largest `length` a peer accepts
-is a setting, 16 MiB by default. A longer frame is a protocol error.
+The key is UTF-8. The body is opaque bytes. END, CLOCK and PING have no body. The id of CLOCK and
+of PING is 16 zero bytes. The largest `length` a peer accepts is a setting, 16 MiB by default. A longer frame is a protocol error.
 
 ## Kinds
 
@@ -64,6 +65,7 @@ is a setting, 16 MiB by default. A longer frame is a protocol error.
 | `0x02` | REPLY | replier | no | number of this reply, from 0 | bit 0: the body is an error |
 | `0x03` | END | replier | no | number of replies sent | bit 0: no handler for the key. bit 1: busy, the request was refused |
 | `0x04` | CLOCK | both sides | no | the sender's clock now | none |
+| `0x05` | PING | both sides | no | the sender's ping time in milliseconds, 1 or more | none |
 
 Kinds `0x10` to `0x3F` are reserved for the operations that are not designed yet. Every other
 value is unassigned.
@@ -102,6 +104,10 @@ most that limit. [Operations](operations.md#clocks) says how long a replier keep
     - CLOCK with a key, a body, a flag or a non-zero id
     - a second CLOCK, or another frame before the CLOCK
     - no CLOCK within the handshake limit
+    - PING with a key, a body, a flag or a non-zero id, or with an argument of `0`
+    - PING to a peer whose preface does not have capability bit 1
+- A peer with capability bit 1 that sends no PING is not a protocol error. It is closed only
+  when it sends nothing for longer than the limit ([link check](operations.md#link-check)).
 - REPLY or END for an id with no open request: dropped. Not an error.
 - REPLY with a number other than the next expected from that peer: dropped. Not an error.
 - A replier may send the REPLY and END frames of one id again, from number 0, after a REQUEST with

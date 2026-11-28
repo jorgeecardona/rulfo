@@ -1,6 +1,7 @@
 # Operations
 
-This page lists what a program can ask rulfo to do. Only `request` is designed in detail.
+This page lists what a program can ask rulfo to do. `request` and the link check are
+designed in detail.
 The bytes are in [Wire format](wire-format.md).
 
 ## request
@@ -108,16 +109,57 @@ Limits:
 What a replier that crashed looks like to the requester: no end arrives, and the outcome is
 `expired`.
 
+## link check
+
+A side learns that the other side is silent, and closes the connection. This is designed and
+checked in a [model](model.md#link-check). It is not built: no released version sends a PING.
+
+Both sides send a PING frame (see [Wire format](wire-format.md#kinds)) from time to time. A side
+that reads nothing for too long reports the other side as silent. That means one of three things,
+and rulfo cannot tell them apart: the network drops the bytes, the other process died, or it did
+not run for a long time.
+
+Rules:
+
+1. A side checks a connection only when both prefaces have the link check bit. Otherwise it sends
+   no PING and never reports silence on that connection.
+2. A side sends a PING as its first frame after its CLOCK, and one more each time its ping time has
+   passed (a setting, 10 s by default). A PING carries that ping time.
+3. A side keeps a silence count, a time. It starts at zero when the side reads the preface of the
+   other side. Every byte that the side reads sets it to zero. What it sends does not. A PING has
+   no answer.
+4. The limit of a side is its silence time (a setting, 30 s by default), or 3 times the ping time
+   in the newest PING it read, whichever is longer.
+5. A side whose count is above its limit closes the connection and reports the other side as
+   silent.
+6. The count grows only while the side runs. The side reads its clock at least once in each step:
+   a quarter of its ping time, and at most 1 s. Each time, it adds the time since the last reading,
+   but at most one step. So a pause of the side (a suspended machine, a stopped program) adds at
+   most one step.
+7. A silent connection ends like any other. Open requests stay open until their deadline and are
+   sent again on the next connection (rule 6 of `request`). Kept ids stay kept.
+8. The core holds at most one PING that the transport did not take. A side that cannot queue a
+   PING tries again later and does not queue a second one.
+
+Limits:
+
+- A side that sends but does not read is not detected. Its requests expire.
+- A report comes after the limit of running time, and one step. A side that pauses often reports
+  later.
+- A side that pauses again and again, and never reads in between, adds one step for each pause.
+- A side whose program runs but does not read hears nothing, and closes the connection itself.
+- A network that delays bytes for longer than the limit gives a report.
+
 ## Planned and not planned
 
-Only `request` is built. The other rows have no frames, rules or model yet. A rule is written and
-checked in a model before its code.
+Only `request` is built. The link check has frames, rules and a model. The other rows have none
+of them yet. A rule is written and checked in a model before its code.
 
 | Need | Covered by | What it states |
 |---|---|---|
 | Request and reply, a query, a batch with an acknowledgement | `request`, built | One of the four outcomes. |
 | The newest value of a key, state pushed to many parties | `latest`, planned next | A subscriber that stays connected ends with the newest version of each key. Versions never go back. Values in between can be skipped. Memory is one value for each key. |
-| Learn that the other side is gone | a link check (PING) and values tied to a connection, planned | "Gone" is reported only after the connection ended, or stayed silent for longer than a limit. |
+| Learn that the other side is gone | a link check (PING), designed and modelled but not built yet | "Gone" is reported only after the connection ended, or stayed silent for longer than a limit. |
 | A task for one of several workers (PUSH/PULL) | `work`, waits for a program that needs it | A task is offered until it is acknowledged, so it can run twice. |
 
 The shape that `latest` and the link check keep:
