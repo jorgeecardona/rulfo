@@ -75,14 +75,6 @@ needs:
       - "test:tests/test_server.py::test_a_server_serves_several_parties_by_name"
       - "test:tests/test_server.py::test_a_party_that_reconnects_keeps_its_peer_and_its_request_runs_once"
       - "test:tests/test_server.py::test_a_connection_with_the_same_name_replaces_the_first"
-    attestation:
-      who: claude-fable-5-2
-      date: '2026-11-28'
-      kind: ai
-      verdict: pass
-      comment: 'The tests send a request to each of two names, read the caller in a handler,
-        reconnect one name and replace a connection by one with the same name. Not covered:
-        more than two names at once.'
 
   - id: RF-9
     text: >
@@ -96,14 +88,6 @@ needs:
       - "test:tests/test_request_reply_model.py::test_a_takeover_keeps_every_invariant_and_always_ends"
       - "test:tests/test_request_reply_model.py::test_a_takeover_copy_that_is_not_marked_makes_busy_wrong"
       - "test:tests/test_request_reply_model.py::test_a_takeover_that_does_not_wait_for_a_connection_makes_unroutable_wrong"
-    attestation:
-      who: claude-fable-5-2
-      date: '2026-11-28'
-      kind: ai
-      verdict: pass
-      comment: 'Two asyncio tests send one request from two processes. The model checks
-        rule 16 with a takeover and fails without the mark and without the wait. Not covered:
-        two requester processes alive at once.'
 
   - id: RF-7
     text: >
