@@ -675,14 +675,14 @@ void rf_poll(rf_peer *peer, uint64_t now, rf_event *event) {
         return;
     }
     advance_count(peer, now);
-    if (peer->link_check && peer->link == LINK_READY) {
-        if (peer->silent_count > limit_ms(peer)) {
-            (void)close_link(peer, RF_ERR_SILENT, event);
-            return;
-        }
-        if (now >= peer->ping_due_at) {
-            queue_ping(peer, now);
-        }
+    if (peer->link_check && peer->link == LINK_READY && peer->silent_count > limit_ms(peer)) {
+        (void)close_link(peer, RF_ERR_SILENT, event);
+        return;
+    }
+    /* PINGs start with the CLOCK: the other side can be ready before this one is (rule 2). */
+    if (peer->link_check && (peer->link == LINK_CLOCK || peer->link == LINK_READY) &&
+        now >= peer->ping_due_at) {
+        queue_ping(peer, now);
     }
     for (uint32_t i = 0; i < peer->config.max_requests; i++) {
         request *r = &peer->requests[i];
@@ -724,7 +724,8 @@ uint64_t rf_next_time(const rf_peer *peer) {
         /* Wake at least once per step to advance the silence count. */
         next = earlier(next, add(peer->last_now, step_ms(peer)));
     }
-    if (peer->link_check && peer->link == LINK_READY && peer->ping_due_at > peer->last_now) {
+    if (peer->link_check && (peer->link == LINK_CLOCK || peer->link == LINK_READY) &&
+        peer->ping_due_at > peer->last_now) {
         /* Wake when the next PING is due. One that is overdue waits for the next step. */
         next = earlier(next, peer->ping_due_at);
     }

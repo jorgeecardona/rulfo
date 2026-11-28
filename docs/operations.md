@@ -150,13 +150,18 @@ Limits:
 - A side that pauses again and again, and never reads in between, adds one step for each pause.
 - A side whose program runs but does not read hears nothing, and closes the connection itself.
 - A network that delays bytes for longer than the limit gives a report.
+- A side that sends nothing for the silence time less the ping time (20 s with the defaults), for
+  example because a handler blocks its event loop, can be reported.
+- A transport that delivers whole messages, such as a WebSocket, gives nothing while one message
+  is on the way. The Python package sends up to 64 KiB in one message: with the defaults, a link
+  slower than about 20 kbit/s can be reported.
 - In the Python package, PINGs wait in memory while the transport takes nothing: 32 bytes in each
   ping time, until the connection ends.
 
 ## Planned and not planned
 
-Only `request` is built. The link check has frames, rules and a model. The other rows have none
-of them yet. A rule is written and checked in a model before its code.
+`request` and the link check are built. The other rows have no frames, rules or model yet. A rule
+is written and checked in a model before its code.
 
 | Need | Covered by | What it states |
 |---|---|---|

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.19] - 2026-11-28
+
 ### Added
 
 - Link check: each side sends a PING every `Config.ping` seconds (10 by default) and closes a
@@ -22,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A connection that is silent for 30 seconds is now closed. A name whose connection is closed
   leaves `Server.connected`, and a request to it is `unroutable`, where it waited until its
   deadline before.
+- A side that sends nothing for 20 seconds, for example because a handler blocks its event loop,
+  can be closed by the other side.
 - The check needs both sides: with rulfo 0.1.14 or earlier on one side, nothing changes.
 
 ## [0.1.14] - 2026-11-28

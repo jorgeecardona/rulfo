@@ -905,6 +905,29 @@ static void test_link_check_late_calls_keep_the_ping_time(void) {
     close_end(&b);
 }
 
+/* PINGs go on while the CLOCK of the other side has not arrived: that side may be ready. */
+static void test_link_check_pings_before_the_other_clock(void) {
+    rf_config config = config_lc();
+    end a;
+    open_end(&a, &config);
+    uint8_t bytes[96], out[128], scratch[QUEUE];
+    rf_event event;
+    (void)greeting_lc(bytes, 1000, 1000);
+    rf_connected(a.peer, 0);
+    CHECK(rf_output(a.peer, out, sizeof out) == RF_PREFACE_SIZE);
+    put(&a, bytes, RF_PREFACE_SIZE);
+    CHECK(step(&a, 0, scratch, &event) == RF_NEED_MORE);
+    CHECK(rf_output(a.peer, out, sizeof out) == 2 * RF_HEADER_SIZE); /* CLOCK and PING */
+    for (uint64_t now = 250; now <= 1000; now += 250) {
+        CHECK(rf_next_time(a.peer) == now);
+        rf_poll(a.peer, now, &event);
+        CHECK(event.kind == RF_EV_NONE);
+    }
+    CHECK(rf_output(a.peer, out, sizeof out) == RF_HEADER_SIZE);
+    CHECK(out[4] == RF_PING);
+    close_end(&a);
+}
+
 /* With ping_ms=0 (default), no link check: no PINGs and rf_next_time stays UINT64_MAX. */
 static void test_link_check_ping_ms_zero(void) {
     rf_config config;
@@ -952,6 +975,7 @@ int main(void) {
     test_link_check_full_buffer();
     test_link_check_ping_in_parts();
     test_link_check_late_calls_keep_the_ping_time();
+    test_link_check_pings_before_the_other_clock();
     test_link_check_ping_ms_zero();
     puts("peer: all tests passed");
     return 0;

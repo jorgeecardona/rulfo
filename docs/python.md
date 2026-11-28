@@ -116,7 +116,8 @@ What a connection can be (TCP, unix sockets, WebSockets, your own) is in
 [Transports](transports.md). rulfo does not encrypt or authenticate: use a transport that does.
 
 Each side sends a PING every `Config.ping` seconds. When nothing arrives for `Config.silence`
-seconds, `serve` closes the connection and raises `rulfo.Silent`. `peer.checked` says whether this
+seconds, or 3 times the other side's `ping` when that is longer, `serve` closes the connection and
+raises `rulfo.Silent`. `peer.checked` says whether this
 happens on the current connection: both sides need `ping` above 0. See the
 [link check](operations.md#link-check).
 

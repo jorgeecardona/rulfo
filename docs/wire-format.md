@@ -54,7 +54,8 @@ A frame is a 32-byte header, then the key, then the body.
 | 24 | 8 | argument | per kind |
 
 The key is UTF-8. The body is opaque bytes. END, CLOCK and PING have no body. The id of CLOCK and
-of PING is 16 zero bytes. The largest `length` a peer accepts is a setting, 16 MiB by default. A longer frame is a protocol error.
+of PING is 16 zero bytes. The largest `length` a peer accepts
+is a setting, 16 MiB by default. A longer frame is a protocol error.
 
 ## Kinds
 
@@ -104,7 +105,7 @@ most that limit. [Operations](operations.md#clocks) says how long a replier keep
     - a second CLOCK, or another frame before the CLOCK
     - no CLOCK within the handshake limit
     - PING with a key, a body, a flag or a non-zero id, or with an argument of `0`
-    - PING to a peer whose preface does not have capability bit 1
+    - PING on a connection on which one of the two prefaces does not have capability bit 1
 - A peer with capability bit 1 that sends no PING is not a protocol error. It is closed only
   when it sends nothing for longer than the limit ([link check](operations.md#link-check)).
 - REPLY or END for an id with no open request: dropped. Not an error.
