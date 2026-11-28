@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.29] - 2026-11-28
+
+### Added
+
+- A caller that stops waiting stops the work. When the task that awaits `request` is cancelled,
+  when the block of `stream` is left early, and after `StreamStalled`, the other side cancels the
+  handler of that request. Before, the handler ran to its end or to its deadline.
+- Without asyncio: `PeerState.abandon(id, stop=True)` tells the other side, which gets the event
+  `rulfo.StopReceived`. `PeerState.accepts_stop` says whether the other side takes it.
+- In the C core: `rf_stop`, the event `RF_EV_STOP`, the capability bit `RF_CAP_STOP` and the frame
+  kind `0x06`.
+
+### Changed
+
+- A handler that catches its cancellation and goes on, after the caller stopped waiting, sends
+  nothing more: `Request.reply` returns and the reply is dropped.
+- `request_copy` is as before. Cancelling it tells the other side nothing, because a second
+  process may wait for the same id.
+- Nothing is sent to the other side when there is no connection at that moment, and when a `Peer`
+  is closed with `aclose`. Nothing says whether the handler was cancelled.
+- With rulfo 0.1.27 or earlier on the other side, no new frame is sent: a request whose caller
+  stopped waiting runs to its end, as before.
+
 ## [0.1.27] - 2026-11-28
 
 ### Added

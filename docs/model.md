@@ -100,12 +100,18 @@ They show that these states cannot happen:
 
 ### The C core
 
-`tests/test_conformance.py` takes 20000 random runs of the model and makes the same calls on
+`tests/test_conformance.py` takes 28000 random runs of the model and makes the same calls on
 `PeerState`, the Python layer over the C core. After every step the two agree on the outcome, the
 replies received, the requests given to each handler and the replies after the outcome. Half of
 the runs store replies and send them again, and half store none.
 
-8000 of the runs can have a takeover, with one or two repliers. The requester gets a new
+8000 of the runs can have a requester that stops waiting, with one or two repliers. The test
+calls `abandon(stop=True)` and puts the STOP behind the copies that are not read yet. When the
+replier gives `StopReceived`, the test calls `reply` once more and then `give_up`, and nothing
+may go on the wire. The runs must reach a STOP before the handler started, before its first
+reply, after a reply, for an id that has ended and for an id that is not known.
+
+12000 of the runs can have a takeover, with one or two repliers. The requester gets a new
 `PeerState` with no open request. The replier keeps its own. After the new connection, the new
 `PeerState` sends the request with `sent_before=True`. A request that waits for a connection is
 not in `PeerState`: `Peer` holds it, so the test sets `expired` at the deadline for it.
@@ -115,7 +121,10 @@ It does not replay:
 - a first send without a connection: `PeerState.request` raises, and `Peer` turns that into
   `unroutable`. `tests/test_server.py` covers it;
 
-- a copy read from a closed connection: one `rf_peer` has one connection at a time;
+- a copy or a STOP read from a closed connection: one `rf_peer` has one connection at a time.
+  So the replay has no copy that is read after the STOP of its id;
+- a replier without the stop bit: the C core always has it. `tests/test_stop.py` and
+  `core/tests/test_stop.c` cover a peer of 0.1.27;
 - a deadline that passes on one side only: the test uses one clock;
 - calls that the model never makes, and frames that arrive in pieces. The C tests, the fuzz
   targets in `core/` and `tests/test_peer_state*.py` cover these.

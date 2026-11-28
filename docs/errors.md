@@ -48,6 +48,7 @@ again".
 | `rulfo.Busy` after a reply | an error reply, then `completed` | Yes |
 | any other `Exception` | an error reply, then `completed` | Yes |
 | nothing: it still runs at the deadline, and is cancelled | the outcome `expired` | No |
+| nothing: the requester stopped waiting, and it is cancelled | nothing: it does not wait | No |
 
 - An error reply has `error=True`, and its body is `TypeName: message`. The text of your
   exception goes to the other side: catch exceptions whose text must stay private.

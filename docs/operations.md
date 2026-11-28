@@ -1,8 +1,7 @@
 # Operations
 
 This page lists what a program can ask rulfo to do. `request`, the link check and `latest` are
-designed and built. The STOP of `request` (rules 17 and 18) is designed and not built yet. The
-bytes are in [Wire format](wire-format.md).
+designed and built. The bytes are in [Wire format](wire-format.md).
 
 ## request
 
@@ -81,6 +80,10 @@ Rules:
 
 A STOP saves work: the handler of a request that nobody waits for is cancelled. It promises
 nothing. A requester that stopped waiting cannot learn whether the handler was cancelled.
+
+In the Python package, `Peer.request` and `Peer.stream` send a STOP when the program stops
+waiting: see [Cancel](python.md#cancel). `request_copy` sends none, because rule 17 cannot be
+known there: another process may send the same id.
 
 A STOP stops nothing in these cases, and the handler then runs to its end or to its deadline:
 
@@ -282,6 +285,7 @@ code.
 | Request and reply, a query, a batch with an acknowledgement | `request`, built | One of the four outcomes. |
 | The newest value of a key, state pushed to many parties | [`latest`](#latest), built | A watcher that stays connected ends with the newest version of each key. On one connection versions never go back. Values in between can be skipped. Memory is one value for each key. |
 | Learn that the other side is gone | a link check (PING), built | "Gone" is reported only after the connection ended, or stayed silent for longer than a limit. |
+| Stop work that nobody waits for | [STOP](#stopping-a-request) of `request`, built | A replier that reads the STOP cancels the handler and sends nothing more. A STOP can be lost: nothing says that it arrived. |
 | Who is connected | [`presence_key`](server.md#who-is-connected) of `Server`, built | A `latest` value with the names that have a connection. |
 | A task for one of several workers (PUSH/PULL) | `work`, waits for a program that needs it | A task is offered until it is acknowledged, so it can run twice. |
 

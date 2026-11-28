@@ -81,6 +81,8 @@ For [`latest`](latest.md), a watcher calls `watch`, and a holder passes a `Store
 
 ::: rulfo.RequestReceived
 
+::: rulfo.StopReceived
+
 ::: rulfo.ValueReceived
 
 ::: rulfo.WatchEnded

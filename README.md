@@ -154,6 +154,8 @@ schema, or a language other than Python. rulfo has none of them.
 - A request stays open across a reconnect. Replies lost in the reconnect are sent again, up to
   a memory limit.
 - Limits with a stated result: a replier at `max_running` refuses with `busy`.
+- A caller that stops waiting stops the work: cancelling `request`, or leaving `stream` early,
+  cancels the handler on the other side.
 - The newest value of a key: one side calls `put`, the other calls `watch`. A slow watcher skips
   values and ends on the newest. Nothing is queued for it. See
   [Latest value](https://cardona-oss.gitlab.io/rulfo/latest/).
@@ -184,7 +186,8 @@ schema, or a language other than Python. rulfo has none of them.
 - A replier that restarts forgets the ids it ran. A request that is still open runs again, and
   the handler sees `request.repeat` as true.
 - `request` keeps all replies in memory until the outcome.
-- Cancelling the task that awaits `request` does not stop the handler on the other side.
+- Cancelling the task that awaits `request` cancels the handler on the other side only when
+  there is a connection at that moment. Nothing says whether it was cancelled.
 - The model covers small cases only. [Model](https://cardona-oss.gitlab.io/rulfo/model/) lists
   what it proves and what it does not.
 

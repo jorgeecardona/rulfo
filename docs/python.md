@@ -54,14 +54,14 @@ outcome: completed
 
 - The loop ends when the request has its outcome. `replies.outcome` is None before that. Check
   it: a loop over a request that expired ends like any other loop, with fewer replies.
-- Leaving the block earlier drops the request. The other side is not told, and may run it to
-  its end.
+- Leaving the block earlier drops the request and tells the other side, which cancels the
+  handler: see [Cancel](#cancel).
 - While `stream_queue` replies or more wait, the `Peer` reads nothing: every other request of
   this `Peer` waits too, for as long as the program is behind.
 - The program has to take the replies of one read from the transport (up to 64 KiB with
   `StreamTransport`) in each `stream_stall` seconds. One that takes none, or falls further behind,
-  gets `StreamStalled`, and the request is dropped. With the link check this time is at most half
-  of `silence`.
+  gets `StreamStalled`, and the request is dropped: the other side is told, as when the block is
+  left. With the link check this time is at most half of `silence`.
 - So at most `stream_queue` replies wait, plus those of two reads.
 - Do not wait inside the loop for another request of the same `Peer`: while the queue is full, its
   replies are not read, and the stream stalls.
@@ -159,10 +159,23 @@ happens on the current connection: both sides need `ping` above 0. See the
 
 ## Cancel
 
-- Cancelling the task that awaits `request` stops the wait. Nothing is sent: the handler on the
-  other side runs to its end or to the deadline.
+- Cancelling the task that awaits `request` stops the wait. So does leaving the block of
+  `stream` early, and `StreamStalled`. The `Peer` then sends a STOP, and the other side cancels
+  the handler of that request.
+- The handler gets `asyncio.CancelledError` at its next `await`, as at the deadline. What it did
+  before stays done.
+- A handler that catches the cancellation and goes on keeps one of `max_running` until it
+  returns. Its replies are not sent.
+- No STOP is sent in these cases, and the handler runs to its end or to the deadline:
+    - there is no connection at that moment, or its handshake is not done;
+    - the other side runs rulfo 0.1.27 or earlier;
+    - the call is `request_copy`: another process may wait for the same id;
+    - the `Peer` is closed with `aclose`.
+- A STOP has no answer, and it is lost when the connection ends before the other side reads it.
+  Nothing tells the program whether the handler was cancelled.
 - A disconnect cancels no handler. Its replies are stored and sent when the requester asks again.
 - A handler is cancelled at its deadline and by `aclose`. No end is sent for it.
+- The rules are in [Operations](operations.md#stopping-a-request).
 
 ## Limits and waiting
 
@@ -271,7 +284,9 @@ result = await server.request_copy(
 - Pass the clock as `Peer(clock=...)` or `Server(clock=...)`. Two senders may differ by at most
   `keep` minus `handshake`: 55 s with the defaults. rulfo does not check this. Senders that
   differ by more, or a clock that jumps, can make a request run twice.
-- Do not send an id again after you cancelled its call.
+- Cancelling the call of `request_copy` sends no STOP: a second process that sends the id would
+  wait for a handler that was cancelled, and get `expired`. The request may run to its end.
+- Do not send an id again from the same `Peer` after you cancelled its call.
 
 ## Without asyncio
 

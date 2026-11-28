@@ -118,3 +118,19 @@ needs:
     proofs:
       - "test:tests/test_stream.py::test_every_reply_arrives_in_order_and_few_wait"
       - "test:tests/test_stream.py::test_a_program_that_stops_taking_gets_stalled_and_the_peer_goes_on"
+
+  - id: RF-16
+    text: >
+      When the developer stops waiting for a request, they can have its handler on the other
+      side cancelled, and a request that a second process takes over keeps running.
+    sources:
+      - {kind: assumption, date: 2026-11-28, locator: "docs/operations.md#stopping-a-request"}
+    proofs:
+      - "test:tests/test_stop.py::test_cancelling_a_request_cancels_its_handler"
+      - "test:tests/test_stop.py::test_a_stream_that_stalls_cancels_its_handler"
+      - "test:tests/test_stream.py::test_leaving_the_block_drops_the_request"
+      - "test:tests/test_stop.py::test_a_cancelled_copy_does_not_stop_the_request_that_another_process_takes_over"
+      - "test:tests/test_stop.py::test_a_peer_of_0_1_27_gets_no_stop_and_nothing_else_that_is_new"
+      - "test:tests/test_request_reply_model.py::test_a_process_that_sends_a_stop_when_it_is_replaced_stops_the_new_one"
+      - "test:tests/test_request_reply_model.py::test_forgetting_the_id_at_the_stop_runs_a_late_copy_again"
+      - "test:tests/test_peer_state_walk.py::test_random_runs_with_requesters_that_stop_waiting"
