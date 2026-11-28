@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.27] - 2026-11-28
+
+### Added
+
+- `Server(presence_key=...)`: the server keeps the names that have a connection under that key, as
+  a JSON list. A client watches it to see who is connected.
+
 ## [0.1.26] - 2026-11-28
 
 ### Added

@@ -159,6 +159,8 @@ schema, or a language other than Python. rulfo has none of them.
   [Latest value](https://cardona-oss.gitlab.io/rulfo/latest/).
 - A silent connection is closed: each side sends a PING every 10 s and raises `rulfo.Silent`
   after 30 s without a byte.
+- Who is connected: with `Server(presence_key=...)` the clients watch the list of the names that
+  have a connection.
 - Many clients: `rulfo.Server` keeps one `Peer` for each name, and your program accepts the
   connections.
 - A request that a second process can take over: `request_copy` sends an id and a deadline that you

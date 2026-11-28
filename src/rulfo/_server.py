@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import json
+import logging
 from collections.abc import AsyncGenerator, Callable, Mapping
 from dataclasses import dataclass
 
@@ -10,6 +12,8 @@ from rulfo._peer import Handler, Peer, Stream, Watch, check_request, ended_strea
 from rulfo._store import Store
 from rulfo._transport import Transport
 from rulfo._types import Config, Outcome, PeerClosed, Result
+
+_log = logging.getLogger("rulfo")
 
 
 @dataclass(eq=False)
@@ -37,9 +41,13 @@ class Server:
         clock: The clock of every ``Peer``.
         store: The values this side holds, one store for all parties. With it each party can
             watch a key.
+        presence_key: A key under which the server keeps the names that have a connection now,
+            as a JSON list, sorted. A party watches it to see who is connected. Makes a
+            ``Store`` when ``store`` is not given.
 
     Raises:
-        ValueError: A ``store`` whose ``max_value`` is above ``Config.max_length``.
+        ValueError: A ``store`` whose ``max_value`` is above ``Config.max_length``, or a
+            ``presence_key`` that the store does not take.
     """
 
     def __init__(
@@ -49,8 +57,11 @@ class Server:
         config: Config | None = None,
         clock: Callable[[], int] | None = None,
         store: Store | None = None,
+        presence_key: str | None = None,
     ) -> None:
         self.config = config or Config()
+        if presence_key is not None and store is None:
+            store = Store()
         if store is not None and store.max_value > self.config.max_length:
             msg = f"max_value of the store ({store.max_value}) is above max_length"
             raise ValueError(msg)
@@ -59,6 +70,10 @@ class Server:
         self._clock = clock
         self._parties: dict[str, _Party] = {}
         self._closed = False
+        self._presence_key = presence_key
+        self._announced = b"[]"
+        if presence_key is not None and store is not None:
+            store.put(presence_key, self._announced)
 
     @property
     def store(self) -> Store | None:
@@ -255,8 +270,23 @@ class Server:
                 name=name,
                 store=self._store,
             )
+            peer._connection_changed = self._announce  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
             party = self._parties[name] = _Party(peer)
         return party
+
+    def _announce(self) -> None:
+        """Puts the names with a connection under ``presence_key``, when they changed."""
+        if self._presence_key is None or self._store is None:
+            return
+        names = json.dumps(self.connected).encode()
+        if names == self._announced:
+            return
+        try:
+            self._store.put(self._presence_key, names)
+        except ValueError:  # more names than the store takes in one value
+            _log.exception("the names under %r are out of date", self._presence_key)
+            return
+        self._announced = names
 
     def _drop_idle(self) -> None:
         for name, party in list(self._parties.items()):

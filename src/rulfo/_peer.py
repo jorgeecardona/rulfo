@@ -373,6 +373,8 @@ class Peer:
         self._running: set[asyncio.Task[None]] = set()
         self._timer: asyncio.TimerHandle | None = None
         self._closed = False
+        # Server sets it: called when the connection can be used, and when it is gone.
+        self._connection_changed: Callable[[], None] = lambda: None
 
     @property
     def store(self) -> Store | None:
@@ -938,11 +940,13 @@ class Peer:
             self._state.disconnected()
             self._after()
             self._notify()
+            self._connection_changed()
 
     def _dispatch(self, events: list[Event]) -> None:  # noqa: C901, PLR0912
         for event in events:
             match event:
                 case Ready():
+                    self._connection_changed()
                     self._notify()
                     for watching in self._watches.values():  # it can see who it talks to
                         watching.wake.set()

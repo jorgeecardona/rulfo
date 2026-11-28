@@ -37,3 +37,13 @@ needs:
       - "test:tests/test_latest.py::test_aclose_of_a_server_ends_its_watches"
       - "test:tests/test_latest.py::test_a_server_keeps_a_party_with_a_watch_and_drops_an_idle_one"
       - "test:tests/test_examples.py::test_the_latest_status_example_prints_what_the_page_shows"
+
+  - id: RF-15
+    text: >
+      When a client needs to know which other clients are connected, the developer can let it watch
+      the list that the server keeps, without code that tracks connections.
+    sources:
+      - {kind: assumption, date: 2026-11-28, locator: "docs/server.md#who-is-connected"}
+    proofs:
+      - "test:tests/test_presence.py::test_a_party_sees_who_is_connected_come_and_go"
+      - "test:tests/test_presence.py::test_a_silent_party_leaves_the_list"

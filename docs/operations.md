@@ -249,13 +249,14 @@ code.
 | Request and reply, a query, a batch with an acknowledgement | `request`, built | One of the four outcomes. |
 | The newest value of a key, state pushed to many parties | [`latest`](#latest), built | A watcher that stays connected ends with the newest version of each key. On one connection versions never go back. Values in between can be skipped. Memory is one value for each key. |
 | Learn that the other side is gone | a link check (PING), built | "Gone" is reported only after the connection ended, or stayed silent for longer than a limit. |
+| Who is connected | [`presence_key`](server.md#who-is-connected) of `Server`, built | A `latest` value with the names that have a connection. |
 | A task for one of several workers (PUSH/PULL) | `work`, waits for a program that needs it | A task is offered until it is acknowledged, so it can run twice. |
 
 The shape that `latest` and the link check keep:
 
 - One wire protocol. Each addition has its own capability bit.
-- One connection between two parties. The side that accepts connections holds the values: there is
-  no broker and no second hop.
+- One connection between two parties. Each side holds its own values: there is no broker and no
+  second hop.
 - A slow watcher gets fewer values in between. There is no queue for each watcher.
 
 ## Not built

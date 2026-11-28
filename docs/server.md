@@ -115,6 +115,35 @@ running open. It ends `expired` at its deadline, or it runs again on a server th
 reaches before then, as in the
 [Quickstart](quickstart.md#stop-the-server-during-a-request).
 
+## Who is connected
+
+In the server process, read `server.connected`. To let a client see it, give the server a
+`presence_key`: the server keeps the names that have a connection under that key, and a client
+[watches](latest.md) it.
+
+```python
+--8<-- "examples/presence.py"
+```
+
+The presence example prints:
+
+```text
+['dashboard']
+['dashboard', 'worker-1']
+['dashboard']
+```
+
+- The value is a JSON list of the names, sorted. A name is in it while a request can be sent to it.
+- A client that stops without closing its connection leaves the list when the
+  [link check](operations.md#link-check) closes it: after about 30 s with the defaults.
+- As with every watched value, a watcher that is slow can miss a change in between. It gets the
+  list of the moment.
+- While a second connection replaces the first of a name, the list can be without it for a moment.
+- Every client that can watch sees every name. Do not set a `presence_key` when names are secret.
+- The key is a normal key of the server's store. Do not `put` it yourself.
+- A list longer than `max_value` of the store (1 MiB) is not written. The server logs an error
+  and keeps the earlier value.
+
 ## What Server does not have
 
 - No listener. Your program calls `asyncio.start_server` or its web framework.
