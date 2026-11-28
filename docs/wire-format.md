@@ -1,7 +1,8 @@
 # Wire format
 
 This page defines the bytes two rulfo peers exchange. Version 1. It covers the `request`
-operation and the PING of the link check (see [Operations](operations.md)).
+operation and the PING of the link check (see [Operations](operations.md)). The frames of
+`latest` are [designed and not built](#latest-designed-not-built).
 
 ## Transport
 
@@ -115,6 +116,44 @@ most that limit. [Operations](operations.md#clocks) says how long a replier keep
 - A replier sends END with a flag only for a REQUEST without bit 0.
 - END with bit 0 from every peer: the outcome is `unroutable`.
 - END from every peer, at least one with bit 1: the outcome is `busy`.
+
+## latest: designed, not built
+
+This section is the design of the frames of [`latest`](operations.md#latest). No release sends or
+accepts them: a peer up to this version closes the connection on kind `0x10`, `0x11` or `0x12`.
+The tables above say what the code does today.
+
+| Capability bit | Meaning |
+|---|---|
+| 2 | this peer holds values: it accepts WATCH and UNWATCH |
+
+| Kind | Name | Sender | Key | Argument | Flags |
+|---|---|---|---|---|---|
+| `0x10` | WATCH | watcher | 1 byte or more | `0` | none |
+| `0x11` | VALUE | holder | no | the version | bit 0: the key has no value. bit 1: refused, the watch is over |
+| `0x12` | UNWATCH | watcher | no | `0` | none |
+
+The id of all three is the watch id. WATCH and UNWATCH have no body. The body of VALUE is the
+value. The reserved kinds become `0x13` to `0x3F`.
+
+A VALUE needs no capability bit of the watcher. A holder sends it only for an id that it read in a
+WATCH on this connection, so a peer that never sends a WATCH never gets one.
+
+Protocol errors, added:
+
+- WATCH with an empty key, a body, a flag or a non-zero argument
+- UNWATCH with a key, a body, a flag or a non-zero argument
+- VALUE with a key, with a flag and a body, with both flags, or refused with an argument other
+  than `0`
+- WATCH or UNWATCH to a peer whose own preface has no bit 2
+- a WATCH with an id that is watched on this connection
+
+Dropped, not errors:
+
+- VALUE for an id that is not watched, and UNWATCH for an id that is not watched
+- VALUE with a version that is not higher than the last one of that watch on this connection
+
+An id is no longer watched after its UNWATCH, after a refused VALUE and when the connection ends.
 
 ## Open questions
 

@@ -207,3 +207,126 @@ tests in `core/` and `tests/test_link_check.py` cover parts of these.
 - Rule 8 in full. In the model a PING waits only behind a large frame. In the code it waits
   until the transport took it.
 - The bytes, and the C and Python code beyond the runs in [The code](#the-code).
+
+## latest
+
+The model is `models/latest.py`. It checks the [rules of `latest`](operations.md#latest).
+`latest` is designed and modelled. It is not built: there is no code in `src/rulfo/` or `core/`
+for it, and no test replays this model on code yet.
+
+### Run it
+
+```bash
+uv run python models/latest.py
+```
+
+```bash
+uv run pytest -q tests/test_latest_model.py
+```
+
+### What it checks
+
+The model has one holder with one key, and 1 or 2 watchers. Each watcher has one watch and one
+connection to the holder.
+
+The transport takes a frame at once and gives the frames in the order they were sent. Toward a
+watcher it takes 1 or 2 frames (the room), then the holder waits. One action reads one frame.
+
+Its faults: up to 4 changes of the key (puts and removes), up to 2 connections that end, one
+restart of the holder with an empty store, one refusal, and up to 2 frames of another operation
+that take room on the connection. Watcher 0 can stop reading, read again and close its watch.
+The largest run has about 28000 states.
+
+A connection that ends is replaced at once: both sides get the next connection in one step. A
+takeover of a `Server` name is the same step. When the party that comes back is another holder
+process, it is the restart.
+
+| Property | Statement | Fails without |
+|---|---|---|
+| Settled is newest | A served watch with no mark, and no WATCH, UNWATCH or VALUE on the way, is live and has the value and version of the store. | a store whose versions go up (rule 2), the answer to a WATCH (5), reading the store when sending (6), the first VALUE taken whatever its version (9), not reading an old connection (10), a version for a remove (12) |
+| Both sides agree | With no WATCH, UNWATCH or refusal on the way, the holder serves a watch when the watcher has it open and sent it on this connection, and only then. | not reading an old connection, on the holder (10), ending a refused watch (13), sending UNWATCH (14) |
+| Live is current | A value that is marked live was sent on the connection that the watcher has now. | not reading an old connection, on the watcher (10), marking values as not live (11) |
+| Versions go up | Two values that a watcher takes from one connection have rising versions. | rule 8 and rule 9, both off |
+| Nothing after the close | No VALUE reaches the program after it closed the watch. | dropping a VALUE of a closed watch (14) |
+| No protocol error | No side reads a frame that [Wire format](wire-format.md#latest-designed-not-built) makes a protocol error. | checking the values bit (3), not reading an old connection, on the holder (10) |
+| The wire is limited | At most the room of the connection waits for one watcher. | one mark for each watch instead of one frame for each change (6, 7) |
+
+"The wire is limited" repeats the condition of rule 7: the holder sends only when there is room.
+It finds only a holder that makes a frame for each change.
+
+"Versions go up" needs two broken rules, because rules 8 and 9 say the same on the two sides. The
+tests show that each one alone is enough.
+
+Three more checks:
+
+- A watcher that reads and keeps its watch is live with the newest value, again and again. This
+  assumes that each side does the work that is due: it reads, sends its WATCH again, and serves
+  a due watch when there is room. A watcher is excused while it does not read, after it closed
+  the watch and after a refusal. It fails without the WATCH after a reconnect (rule 4), and
+  without rules 5, 6, 9 and 10.
+- With two watchers, the one that reads gets the newest value while the other one never reads. It
+  fails when the holder serves the watchers in turn and waits for each (rule 7).
+- With a watcher that does not read and no room, the design still makes every change. A `put`
+  that waits for room cannot (rule 7).
+
+The holder can remove the mark before it waits for room, and read the store when it sends. The
+model has this order too, and it loses no change, also when the connection ends in between.
+
+The tests also show that these states can happen:
+
+- a watcher that has version 1 and gets version 3 next, on one connection
+- "no value" after a remove, and then a value again
+- a watcher that is not live and still has its last value
+- a refused watch that is over and keeps its last value
+- a lower version taken after a restart of the holder
+- a change that waits as a mark while a VALUE, or a frame of another operation, takes the room
+- a VALUE that is on the way when the program closes the watch
+- a connection that ends while its watcher does not read. The first check above says that the
+  watcher gets the newest value when it reads again.
+
+With a holder that has no values bit, no state has a WATCH on the way or a live watch.
+
+### The replay, a later step
+
+The actions are named after the calls that a replay on the C core will make. This is the plan,
+and no test does it yet.
+
+| Action | Call |
+|---|---|
+| `put`, `remove` | the store of the program. The core has no store. |
+| `watch_again_N` | watcher: `rf_watch`, also for the first WATCH, which the model starts with |
+| `holder_reads_N` | holder: `rf_input` with one WATCH or UNWATCH frame |
+| `pump_N` | holder: read the store, then `rf_value` |
+| `refuse_N` | holder: `rf_watch_refuse` |
+| `deliver_N` | watcher: `rf_input` with one frame |
+| `close_0` | watcher: `rf_unwatch` |
+| `drop_N`, `restart` | `rf_disconnected` and `rf_connected` on both sides. A restart also makes a new holder. |
+| `stall_0`, `resume_0`, `send_other_N` | the test holds the bytes back, or adds a PING |
+
+The room is a number that the test keeps: the core gives its bytes at once and does not know how
+many wait.
+
+### What it does not prove
+
+- More than one key, and more than one watch of a watcher. So it does not check that a VALUE goes
+  to the right watch, or that versions are for the whole store.
+- A side that is holder and watcher at once. The two directions share the room, which the model
+  has as frames of another operation.
+- A holder that learns later than the watcher that the connection ended, and a time with no
+  connection. In the model both sides get the next connection in one step.
+- Two holder processes that take turns. A restart is always a new, empty store.
+- A watcher process that is replaced by a new one with no value. For the holder that is a
+  connection that ends.
+- Traffic. Every reconnect sends every value again, and the model does not count bytes. A
+  connection that ends again and again before a large value arrived never delivers it.
+- Other frames that fill the connection for ever. The model has a fixed number of them.
+- A watcher that sends a refused watch again. Rule 13 forbids it. The model has only the watcher
+  that obeys.
+- An UNWATCH that the transport does not take. In the model it is sent at once.
+- A watch id used for a second watch (rule 3).
+- The limits of a holder: the number of watches, of keys and of bytes. A refusal can happen to any
+  served watch.
+- Real times, the link check and requests. A connection that the link check closes is a
+  connection that ends.
+- More than 4 changes, 2 ended connections, one restart or one refusal.
+- The bytes, and any code. Nothing is built.

@@ -1,7 +1,7 @@
 # Operations
 
-This page lists what a program can ask rulfo to do. `request` and the link check are
-designed in detail.
+This page lists what a program can ask rulfo to do. `request` and the link check are designed and
+built. `latest` is designed and checked in a model, and not built.
 The bytes are in [Wire format](wire-format.md).
 
 ## request
@@ -159,15 +159,94 @@ Limits:
 - In the Python package, PINGs wait in memory while the transport takes nothing: 32 bytes in each
   ping time, until the connection ends.
 
+## latest
+
+`latest` is designed and checked in a [model](model.md#latest). It is not built: no release sends
+its frames, and the Python package has no call for it yet.
+
+A holder has a store: for each key at most one value, with a version. A watcher asks for a key and
+gets the newest value, now and after each change. Each side of a connection can be a holder, a
+watcher or both. The two directions share only the connection.
+
+What a watcher can rely on:
+
+| Statement | When |
+|---|---|
+| It ends with the newest version | The connection stays up, the watcher reads, and the holder stops changing the key. |
+| Versions only go up | On one connection. Also after a reconnect, when the holder kept its store. |
+| Its value is marked as not live | From the moment the connection ends until the first value on the next one. |
+| Values in between can be skipped | Always. |
+
+Rules:
+
+1. A key is 1 to 65 535 bytes of UTF-8. A watch matches one key exactly.
+2. A store gives every change a version: a number higher than every version it gave before, for
+   any key. A program may pass its own version when it is higher.
+3. A watcher sends a WATCH only to a holder whose preface has the values bit. A watch has an id of
+   16 bytes, chosen by the watcher. The watcher uses an id for one watch only.
+4. A watch lasts for one connection. On a new connection the watcher sends each open watch again,
+   once, with the same id. The holder keeps nothing of a watch after its connection ended.
+5. A holder that reads a WATCH marks the watch as due, also when nothing changed. So the watcher
+   gets the value of now, or "no value", also when it had the same version before.
+6. After a change of the key, the holder marks each watch of it as due. For a due watch it reads
+   the store and sends that value in one step, with no wait between the two. It removes the mark
+   in that step, or before it. One mark covers any number of changes.
+7. The holder sends a VALUE only when the connection has room: its send buffer is below a limit.
+   It does not wait for one watcher before it serves another. A change of the store (`put`,
+   `remove`) never waits for a watcher.
+8. On one watch, a holder sends only a version that is higher than the last one it sent on this
+   connection. For a due watch with no higher version it removes the mark and sends nothing.
+9. A watcher takes the first VALUE of a watch on a connection whatever its version. After that it
+   takes only a higher version, and drops the rest.
+10. A watcher keeps one value for each watch: the newest. A side reads nothing from an old
+    connection after a new one started. This holds for the watcher and for the holder.
+11. When the connection ends, the watcher marks its values as not live. It still gives the last
+    value to the program.
+12. A removed key is sent as "no value" with a new version. The watch stays, and gets the next
+    value of the key. A key that never had a value is sent as "no value" with the highest version
+    that the store gave.
+13. A holder ends a watch that it does not keep (too many watches, a setting) with a VALUE marked
+    refused. It can do this at any time. The watch is over: the watcher keeps its last value,
+    marks it as not live and does not send the watch again, on this connection or on a later one.
+14. A watcher ends a watch with UNWATCH, when it sent the WATCH on this connection. Otherwise it
+    sends nothing. After the end it drops every VALUE of that id.
+
+Rules 8 and 9 say the same thing on the two sides. A watcher is safe with a holder that breaks
+rule 8, and a holder that keeps rule 8 is safe for a watcher that breaks rule 9.
+
+Limits:
+
+- A holder that restarts has a new store. The watcher takes its first value, also with a lower
+  version (rule 9). A program that needs versions across restarts passes its own versions (rule 2)
+  and compares them.
+- Two holder processes do not share a store. A watcher that moves between them can see an older
+  value. Two processes that connect to a `Server` with one name replace each other, and each turn
+  is such a move.
+- Versions are for the whole store (rule 2). A program that passes its own versions cannot use a
+  lower one for another key.
+- A reconnect sends every watch and every value again. 1000 watches of 1 MiB are 1 GiB for each
+  reconnect. Rule 7 limits the memory, not the traffic.
+- A value that is still on the way when the connection ends starts again from its first byte.
+- A value and a reply share the send buffer. A large value delays every other frame of the
+  connection, PINGs included, and can make a request expire. Keep values small.
+- A watcher whose process does not read gets nothing. With the [link check](#link-check) its
+  connection ends, and after a reconnect it gets the value of that moment.
+- "Live" says that the value came on this connection. It does not say that the holder has no newer
+  one.
+- A peer without the values bit (0.1.21 and older) gets no WATCH. The watch stays open and is
+  never live.
+- Nobody tells the program who watches. There is no "last watcher left" event.
+
 ## Planned and not planned
 
-`request` and the link check are built. The other rows have no frames, rules or model yet. A rule
-is written and checked in a model before its code.
+`request` and the link check are built. `latest` has rules, frames and a model, and no code.
+`work` has no frames, rules or model yet. A rule is written and checked in a model before its
+code.
 
 | Need | Covered by | What it states |
 |---|---|---|
 | Request and reply, a query, a batch with an acknowledgement | `request`, built | One of the four outcomes. |
-| The newest value of a key, state pushed to many parties | `latest`, planned next | A subscriber that stays connected ends with the newest version of each key. Versions never go back. Values in between can be skipped. Memory is one value for each key. |
+| The newest value of a key, state pushed to many parties | [`latest`](#latest), designed and modelled, not built | A watcher that stays connected ends with the newest version of each key. On one connection versions never go back. Values in between can be skipped. Memory is one value for each key. |
 | Learn that the other side is gone | a link check (PING), built | "Gone" is reported only after the connection ended, or stayed silent for longer than a limit. |
 | A task for one of several workers (PUSH/PULL) | `work`, waits for a program that needs it | A task is offered until it is acknowledged, so it can run twice. |
 
@@ -176,7 +255,7 @@ The shape that `latest` and the link check keep:
 - One wire protocol. Each addition has its own capability bit.
 - One connection between two parties. The side that accepts connections holds the values: there is
   no broker and no second hop.
-- A slow subscriber gets fewer values in between. There is no queue for each subscriber.
+- A slow watcher gets fewer values in between. There is no queue for each watcher.
 
 ## Not built
 
