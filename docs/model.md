@@ -212,7 +212,7 @@ tests in `core/` and `tests/test_link_check.py` cover parts of these.
 
 The model is `models/latest.py`. It checks the [rules of `latest`](operations.md#latest).
 The C core, `PeerState` and `Store` are built on these rules, and a test replays the model on
-them. `Peer` and `Server` do not have `latest` yet.
+them. `Peer` and `Server` call `PeerState`: `tests/test_latest.py` has their asyncio tests.
 
 ### Run it
 
@@ -248,7 +248,7 @@ process, it is the restart.
 | Live is current | A value that is marked live was sent on the connection that the watcher has now. | not reading an old connection, on the watcher (10), marking values as not live (11) |
 | Versions go up | Two values that a watcher takes from one connection have rising versions. | rule 8 and rule 9, both off |
 | Nothing after the close | No VALUE reaches the program after it closed the watch. | dropping a VALUE of a closed watch (14) |
-| No protocol error | No side reads a frame that [Wire format](wire-format.md#latest-designed-not-built) makes a protocol error. | checking the values bit (3), not reading an old connection, on the holder (10) |
+| No protocol error | No side reads a frame that [Wire format](wire-format.md#latest) makes a protocol error. | checking the values bit (3), not reading an old connection, on the holder (10) |
 | The wire is limited | At most the room of the connection waits for one watcher. | one mark for each watch instead of one frame for each change (6, 7) |
 
 "The wire is limited" repeats the condition of rule 7: the holder sends only when there is room.
@@ -359,4 +359,4 @@ peer without the values bit.
   connection that ends.
 - More than 4 changes, 2 ended connections, one restart or one refusal.
 - The bytes, and the C and Python code beyond the runs in [The replay](#the-replay). `Peer` and
-  `Server` are not built.
+  `Server` are tested in `tests/test_latest.py`, not replayed.

@@ -74,8 +74,10 @@ A `Peer` allocates memory for `max_ids` ids when it is made. Measured on Linux x
 
 | `max_ids` | Memory for each client |
 |---|---|
-| 4096 (default) | about 235 KB |
-| 256 | about 19 KB |
+| 4096 (default) | about 238 KB |
+| 256 | about 23 KB |
+
+A server with a store adds 2 KB for each client: 32 bytes for each of `max_watched` (64).
 
 ```python
 --8<-- "examples/auth_server.py:config"
@@ -84,8 +86,8 @@ A `Peer` allocates memory for `max_ids` ids when it is made. Measured on Linux x
 `max_ids` also limits the rate of new requests from one client: see
 [Limits and waiting](python.md#limits-and-waiting).
 
-The server drops the `Peer` of a name that has no connection, no open request, no running
-handler and no kept id. It looks for them each time a connection arrives. A name keeps its ids
+The server drops the `Peer` of a name that has no connection, no open request, no open
+`Watch` of the server, no running handler and no kept id. It looks for them each time a connection arrives. A name keeps its ids
 for `keep` (60 s) after the deadline of its last request.
 
 ## Shut down
@@ -123,6 +125,8 @@ reaches before then, as in the
 - No callback when a client connects or disconnects. Your `accept` function knows both: it
   runs before `serve` and after `serve` returns.
 - No request to all clients. Loop over `server.connected` and call `request` for each name.
+  For state that every client needs, `put` a value that the clients watch: see
+  [Latest value](latest.md).
 - No list of the names that are away. `connected` has only the names with a connection. A
   silent client whose connection closes leaves `connected`; a request to that name returns
   `unroutable` until it connects again.

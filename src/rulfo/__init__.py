@@ -1,6 +1,6 @@
 """Messaging where a request gets zero, one or many replies and always an end."""
 
-from rulfo._peer import Handler, Peer, Request, Stream
+from rulfo._peer import Handler, Peer, Request, Stream, Watch
 from rulfo._server import Server
 from rulfo._state import PeerState
 from rulfo._store import Store
@@ -34,7 +34,7 @@ from rulfo._types import (
     WatchState,
 )
 
-__version__ = "0.1.24"  # the single source of truth; pyproject reads it via [tool.hatch.version]
+__version__ = "0.1.25"  # the single source of truth; pyproject reads it via [tool.hatch.version]
 
 __all__ = [
     "Busy",
@@ -68,6 +68,7 @@ __all__ = [
     "Transport",
     "Value",
     "ValueReceived",
+    "Watch",
     "WatchClosed",
     "WatchEnded",
     "WatchReceived",

@@ -6,7 +6,8 @@ import contextlib
 from collections.abc import AsyncGenerator, Callable, Mapping
 from dataclasses import dataclass
 
-from rulfo._peer import Handler, Peer, Stream, check_request, ended_stream, timeout_ms
+from rulfo._peer import Handler, Peer, Stream, Watch, check_request, ended_stream, timeout_ms
+from rulfo._store import Store
 from rulfo._transport import Transport
 from rulfo._types import Config, Outcome, PeerClosed, Result
 
@@ -23,9 +24,9 @@ class Server:
     The program accepts the connections, checks who is calling, and passes each one to ``serve``
     with that name. The ``Peer`` of a name stays across reconnects, so a request that is sent
     again does not run twice. A ``Peer`` that is idle and has no connection is dropped when the
-    next connection arrives.
+    next connection arrives. A ``Peer`` with an open ``Watch`` is not idle.
 
-    Each ``Peer`` allocates memory (about 235 KB with the default ``max_ids``), and the limits of
+    Each ``Peer`` allocates memory (about 238 KB with the default ``max_ids``), and the limits of
     ``config`` count for each party separately.
 
     Use it from one event loop.
@@ -34,6 +35,11 @@ class Server:
         handlers: The handlers of every party. ``Request.caller`` is the name of the caller.
         config: The settings of every ``Peer``.
         clock: The clock of every ``Peer``.
+        store: The values this side holds, one store for all parties. With it each party can
+            watch a key.
+
+    Raises:
+        ValueError: A ``store`` whose ``max_value`` is above ``Config.max_length``.
     """
 
     def __init__(
@@ -42,12 +48,22 @@ class Server:
         handlers: Mapping[str, Handler] | None = None,
         config: Config | None = None,
         clock: Callable[[], int] | None = None,
+        store: Store | None = None,
     ) -> None:
         self.config = config or Config()
+        if store is not None and store.max_value > self.config.max_length:
+            msg = f"max_value of the store ({store.max_value}) is above max_length"
+            raise ValueError(msg)
+        self._store = store
         self._handlers = dict(handlers or {})
         self._clock = clock
         self._parties: dict[str, _Party] = {}
         self._closed = False
+
+    @property
+    def store(self) -> Store | None:
+        """The values this side holds. None: no party can watch."""
+        return self._store
 
     @property
     def connected(self) -> tuple[str, ...]:
@@ -164,6 +180,54 @@ class Server:
             if party.serving == 0 and party.peer.idle and self._parties.get(name) is party:
                 del self._parties[name]
 
+    def put(self, key: str, body: bytes) -> int:
+        """Sets the value of ``key`` for every party and returns its version. It never waits.
+
+        Each party that watches the key gets the value when its connection has room, or a
+        newer one. A party that does not read delays no other party. See ``Store.put``.
+
+        Raises:
+            ValueError: A bad key, or a value or a store above the limits of the ``Store``.
+            RuntimeError: This ``Server`` has no store.
+        """
+        return self._held().put(key, body)
+
+    def remove(self, key: str) -> int:
+        """Removes the value of ``key``. It never waits. See ``Peer.remove``.
+
+        Raises:
+            ValueError: A bad key.
+            RuntimeError: This ``Server`` has no store.
+        """
+        return self._held().remove(key)
+
+    def watch(self, name: str, key: str) -> Watch:
+        """Starts a watch of ``key`` on the party ``name``. See ``Peer.watch``.
+
+        It does not wait, also for a name that has not connected yet. The ``Peer`` of ``name``
+        is kept until ``Watch.close``.
+
+        Raises:
+            ValueError: A key that is not 1 to 65 535 bytes of UTF-8.
+            CallError: ``Config.max_watches`` watches of ``name`` are open.
+            PeerClosed: ``aclose`` was called.
+        """
+        if self._closed:
+            raise PeerClosed
+        known = name in self._parties
+        try:
+            return self._party(name).peer.watch(key)
+        except BaseException:
+            if not known:  # a Peer made for a watch that did not start is of no use
+                self._parties.pop(name, None)
+            raise
+
+    def _held(self) -> Store:
+        if self._store is None:
+            msg = "this Server has no store: pass store=rulfo.Store()"
+            raise RuntimeError(msg)
+        return self._store
+
     async def aclose(self) -> None:
         """Closes every ``Peer``. If this call is cancelled, call it again.
 
@@ -184,7 +248,13 @@ class Server:
     def _party(self, name: str) -> _Party:
         party = self._parties.get(name)
         if party is None:
-            peer = Peer(handlers=self._handlers, config=self.config, clock=self._clock, name=name)
+            peer = Peer(
+                handlers=self._handlers,
+                config=self.config,
+                clock=self._clock,
+                name=name,
+                store=self._store,
+            )
             party = self._parties[name] = _Party(peer)
         return party
 

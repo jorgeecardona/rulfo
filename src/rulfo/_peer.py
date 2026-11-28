@@ -13,9 +13,11 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 
 from rulfo._state import PeerState
+from rulfo._store import Store
 from rulfo._transport import Transport
 from rulfo._types import (
     Busy,
+    CallError,
     Closed,
     Config,
     Ended,
@@ -32,6 +34,7 @@ from rulfo._types import (
     RulfoError,
     Silent,
     StreamStalled,
+    Value,
     ValueReceived,
     WatchClosed,
     WatchEnded,
@@ -82,6 +85,7 @@ class _Link:
 
     transport: Transport
     wake: asyncio.Event = field(default_factory=asyncio.Event)  # bytes wait to be sent
+    due: asyncio.Event = field(default_factory=asyncio.Event)  # a watch of the other side is due
     stop: asyncio.Event = field(default_factory=asyncio.Event)  # end this connection
     done: asyncio.Event = field(default_factory=asyncio.Event)  # nothing more is read from it
     sending: int = 0  # bytes given to the transport and not yet sent
@@ -160,6 +164,118 @@ def ended_stream(outcome: Outcome) -> Stream:
     return Stream(pending, lambda: None)
 
 
+@dataclass(eq=False)
+class _Watching:
+    """An open watch of this side: what its ``Watch`` and its ``Peer`` share."""
+
+    key: str
+    value: Value | None = None
+    arrived: int = 0  # values that arrived
+    wake: asyncio.Event = field(default_factory=asyncio.Event)  # a waiting call looks again
+    closed: bool = False  # by the program
+    refused: bool = False  # by the other side
+
+
+class Watch:
+    """The newest value of one key of the other side. Made by ``Peer.watch``.
+
+    It keeps one value: a newer one replaces it, read or not. Iterate over it with
+    ``async for`` to get each value that arrives, starting with the one it has. A loop that is
+    slow gets the newest value next and none of those in between. After a reconnect the loop
+    gets the value again, also when it did not change. Use one loop for one ``Watch``.
+
+    The watch stays open across reconnects until ``close``. An open watch takes one of
+    ``Config.max_watches``, and its ``Peer`` is not idle.
+
+    Iterating ends after ``close``. It raises ``PeerClosed`` after ``aclose`` of the ``Peer``,
+    and ``CallError`` as ``get`` does.
+    """
+
+    def __init__(
+        self,
+        watching: _Watching,
+        live: Callable[[], bool],
+        failure: Callable[[], RulfoError | None],
+        close: Callable[[], None],
+    ) -> None:
+        self._watching = watching
+        self._live = live
+        self._failure = failure
+        self._close = close
+        self._given = 0  # ``arrived`` when the loop took its last value
+
+    @property
+    def key(self) -> str:
+        """The key that is watched."""
+        return self._watching.key
+
+    @property
+    def value(self) -> Value | None:
+        """The newest value that arrived. None before the first one.
+
+        A ``Value`` whose ``body`` is None says that the key has no value. The value stays
+        after the connection ended, after a refusal and after ``close``.
+        """
+        return self._watching.value
+
+    @property
+    def live(self) -> bool:
+        """Whether ``value`` arrived on the connection of now.
+
+        False from the end of a connection until the first value on the next one, and for a
+        watch that is over. True does not say that the other side has no newer value.
+        """
+        return self._live()
+
+    async def get(self) -> Value:
+        """Returns the value when it is live: at once, or after the next one arrived.
+
+        Without a connection it waits for one. Limit the wait with ``asyncio.timeout``.
+
+        Raises:
+            CallError: The other side refused the watch, or it holds no values (a ``Peer``
+                without a store, or rulfo 0.1.21 or earlier), or ``close`` was called.
+            PeerClosed: ``aclose`` of the ``Peer`` was called.
+        """
+        watching = self._watching
+        while True:
+            if watching.value is not None and self._live():
+                return watching.value
+            await self._wait()
+
+    def close(self) -> None:
+        """Ends the watch. A second call does nothing.
+
+        The other side is told when it got the watch on this connection. A ``get`` that waits
+        raises ``CallError``, and a loop that waits ends.
+        """
+        self._close()
+
+    def __aiter__(self) -> Watch:
+        return self
+
+    async def __anext__(self) -> Value:
+        watching = self._watching
+        while True:
+            if watching.closed:
+                raise StopAsyncIteration
+            if watching.value is not None and watching.arrived != self._given:
+                if isinstance(failure := self._failure(), PeerClosed):
+                    raise failure
+                # No await from here to the return: a cancelled wait takes no value.
+                self._given = watching.arrived
+                return watching.value
+            await self._wait()
+
+    async def _wait(self) -> None:
+        """Waits until something changed. Raises when no value can arrive as things are."""
+        failure = self._failure()
+        if failure is not None:
+            raise failure
+        self._watching.wake.clear()
+        await self._watching.wake.wait()
+
+
 class Request:
     """A request that a handler runs.
 
@@ -225,6 +341,12 @@ class Peer:
             copies of one id need a shared clock (rule 14 in the operations page).
         name: A name for the remote party. Handlers read it as ``Request.caller``. With
             ``Server``, this is the authenticated name passed to ``Server.serve``.
+        store: The values this side holds. With it the other side can watch a key. Several
+            ``Peer`` can share one store.
+
+    Raises:
+        ValueError: A setting out of range, or a ``store`` whose ``max_value`` is above
+            ``Config.max_length``.
     """
 
     def __init__(
@@ -234,10 +356,13 @@ class Peer:
         config: Config | None = None,
         clock: Callable[[], int] | None = None,
         name: str = "",
+        store: Store | None = None,
     ) -> None:
         self.name = name
+        self._store = store
         self._calls = 0  # calls of request and request_copy that have not returned
-        self._state = PeerState(config)
+        self._state = PeerState(config, store=store, on_due=self._on_due)
+        self._watches: dict[bytes, _Watching] = {}
         self.config = self._state.config
         self._handlers = dict(handlers or {})
         self._clock = clock or _boot_clock
@@ -248,6 +373,11 @@ class Peer:
         self._running: set[asyncio.Task[None]] = set()
         self._timer: asyncio.TimerHandle | None = None
         self._closed = False
+
+    @property
+    def store(self) -> Store | None:
+        """The values this side holds. None: the other side cannot watch."""
+        return self._store
 
     @property
     def connected(self) -> bool:
@@ -261,7 +391,11 @@ class Peer:
 
     @property
     def idle(self) -> bool:
-        """No open request, running handler or kept id: dropping the ``Peer`` loses nothing."""
+        """No open request, open watch, running handler or kept id.
+
+        Dropping an idle ``Peer`` loses nothing. A store does not count: the watches of the
+        other side last for one connection.
+        """
         return self._state.idle and not self._running and not self._calls
 
     @property
@@ -306,6 +440,7 @@ class Peer:
         tasks: list[asyncio.Task[object]] = [
             asyncio.create_task(self._read(link)),
             asyncio.create_task(self._write(link)),
+            asyncio.create_task(self._pump(link)),
             asyncio.create_task(link.stop.wait()),
         ]
         try:
@@ -459,6 +594,111 @@ class Peer:
         finally:
             self._calls -= 1
 
+    def put(self, key: str, body: bytes) -> int:
+        """Sets the value of ``key`` in the store and returns its version. It never waits.
+
+        Each watcher of the key gets the value when its connection has room, or a newer one.
+        The same as ``Store.put`` on the store of this ``Peer``.
+
+        Raises:
+            ValueError: A bad key, or a value or a store above the limits of the ``Store``.
+            RuntimeError: This ``Peer`` has no store.
+        """
+        return self._held().put(key, body)
+
+    def remove(self, key: str) -> int:
+        """Removes the value of ``key`` from the store. It never waits.
+
+        Each watcher of the key gets "no value". Returns the new version, or the version of
+        the store when the key had no value.
+
+        Raises:
+            ValueError: A bad key.
+            RuntimeError: This ``Peer`` has no store.
+        """
+        return self._held().remove(key)
+
+    def watch(self, key: str) -> Watch:
+        """Starts a watch of ``key`` on the other side. It does not wait.
+
+        The watch is sent now, or when there is a connection, and again on each new one.
+        Call ``Watch.close`` when the program does not need it any more.
+
+        Raises:
+            ValueError: A key that is not 1 to 65 535 bytes of UTF-8.
+            CallError: ``Config.max_watches`` watches are open.
+            PeerClosed: ``aclose`` was called.
+        """
+        if self._closed:
+            raise PeerClosed
+        watch_id = os.urandom(_ID_SIZE)  # never used again: rule 3 of ``latest``
+        self._state.watch(watch_id, key)
+        watching = self._watches[watch_id] = _Watching(key)
+        self._after()
+        return Watch(
+            watching,
+            lambda: self._is_live(watch_id),
+            lambda: self._watch_failure(watching),
+            lambda: self._end_watch(watch_id, watching),
+        )
+
+    def _held(self) -> Store:
+        if self._store is None:
+            msg = "this Peer has no store: pass store=rulfo.Store()"
+            raise RuntimeError(msg)
+        return self._store
+
+    def _is_live(self, watch_id: bytes) -> bool:
+        state = self._state.watch_state(watch_id)
+        return state is not None and state.live  # None: the watch is over
+
+    def _watch_failure(self, watching: _Watching) -> RulfoError | None:
+        """Why no value can arrive for a watch as things are now. None: one can."""
+        if watching.closed:
+            return CallError("the watch is closed")
+        if self._closed:
+            return PeerClosed()
+        if watching.refused:
+            return CallError("the other side refused the watch")
+        if self.connected and not self._state.holds_values:
+            return CallError("the other side holds no values")
+        return None
+
+    def _end_watch(self, watch_id: bytes, watching: _Watching) -> None:
+        """Ends a watch that its program closes. Sends nothing for one that is over."""
+        if watching.closed:
+            return
+        watching.closed = True
+        watching.wake.set()
+        if self._watches.get(watch_id) is watching:
+            del self._watches[watch_id]
+            self._state.unwatch(watch_id)
+            self._after()
+
+    def _on_due(self) -> None:
+        # Called in the middle of a call of the state: it only wakes the task.
+        if self._link is not None:
+            self._link.due.set()
+
+    async def _pump(self, link: _Link) -> None:
+        """Sends the values that are due on this connection, one at a time (rule 7).
+
+        It waits for room before each one, so the bytes that wait are at most the send buffer
+        and one value. The state reads the store and queues the frame in one call: no value is
+        held across a wait, and a change during the wait is in the frame (rule 6).
+        """
+        while True:
+            await link.due.wait()
+            link.due.clear()
+            while self._state.due:
+                await self._drain()
+                if link is not self._link:
+                    return
+                served = self._state.send_due()
+                self._after()
+                if not served:  # nothing to serve a mark with: do not spin
+                    break
+
     async def _call(
         self, request_id: bytes, key: str, body: bytes, deadline: int, *, sent_before: bool
     ) -> Result:
@@ -524,7 +764,7 @@ class Peer:
         pending.arrived.set()
 
     async def aclose(self) -> None:
-        """Closes the connection, fails the open requests and cancels the handlers.
+        """Closes the connection, fails the open requests and watches and cancels the handlers.
 
         Bytes that are not sent yet are dropped, also the end of a handler that just returned.
         """
@@ -544,6 +784,10 @@ class Peer:
             self._state.abandon(request_id)
             if not waiting.future.done():
                 waiting.future.set_exception(PeerClosed())
+        watches, self._watches = self._watches, {}
+        for watch_id, watching in watches.items():
+            self._state.unwatch(watch_id)
+            watching.wake.set()
         handlers = [task for task in self._running if task is not asyncio.current_task()]
         for task in handlers:
             task.cancel()
@@ -572,9 +816,10 @@ class Peer:
     def _unsent_limit(self) -> int:
         """More unsent bytes than this end the connection.
 
-        ``request`` and ``reply`` wait far below it. The refusals, the requests sent again and
-        the replies sent again do not wait: a request sent again and the stored replies are
-        counted here, and refusals reach the limit only when the other side stops reading.
+        ``request``, ``reply`` and a value wait far below it. The refusals, the requests sent
+        again and the replies sent again do not wait: a request sent again and the stored
+        replies are counted here, and refusals reach the limit only when the other side stops
+        reading.
         """
         config = self.config
         return (
@@ -582,6 +827,7 @@ class Peer:
             + config.max_length
             + config.replay_bytes
             + self._state.open_bytes
+            + (self._store.max_value if self._store is not None else 0)
         )
 
     def _after(self) -> None:
@@ -687,11 +933,13 @@ class Peer:
             self._after()
             self._notify()
 
-    def _dispatch(self, events: list[Event]) -> None:  # noqa: C901
+    def _dispatch(self, events: list[Event]) -> None:  # noqa: C901, PLR0912
         for event in events:
             match event:
                 case Ready():
                     self._notify()
+                    for watching in self._watches.values():  # it can see who it talks to
+                        watching.wake.set()
                 case Closed(status):
                     if self._link is not None:
                         err = Silent(status) if status == "RF_ERR_SILENT" else ProtocolError(status)
@@ -708,10 +956,17 @@ class Peer:
                     self._notify()
                 case RequestReceived():
                     self._start(event)
-                case ValueReceived() | WatchEnded() | WatchReceived() | WatchClosed():
-                    # ``latest`` is not in ``Peer`` yet. It opens no watch and has no store,
-                    # so the state gives none of these: nothing to do, and nothing to undo.
-                    pass
+                case ValueReceived(watch_id, value):
+                    if watching := self._watches.get(watch_id):
+                        watching.value = value
+                        watching.arrived += 1
+                        watching.wake.set()
+                case WatchEnded(watch_id):
+                    if watching := self._watches.pop(watch_id, None):
+                        watching.refused = True
+                        watching.wake.set()
+                case WatchReceived() | WatchClosed():
+                    pass  # the state keeps the watch and its mark, and calls ``_on_due``
 
     def _start(self, event: RequestReceived) -> None:
         handler = self._handlers.get(event.key)

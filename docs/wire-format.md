@@ -2,8 +2,7 @@
 
 This page defines the bytes two rulfo peers exchange. Version 1. It covers the `request`
 operation and the PING of the link check (see [Operations](operations.md)). The frames of
-`latest` have [a section of their own](#latest-designed-not-built): `Peer` and `Server` do not
-use them yet.
+`latest` have [a section of their own](#latest).
 
 ## Transport
 
@@ -118,12 +117,12 @@ most that limit. [Operations](operations.md#clocks) says how long a replier keep
 - END with bit 0 from every peer: the outcome is `unroutable`.
 - END from every peer, at least one with bit 1: the outcome is `busy`.
 
-## latest: designed, not built
+## latest
 
-This section has the frames of [`latest`](operations.md#latest). The C core reads and writes
-them, and so does `PeerState` with a `Store`. `Peer` and `Server` do not yet: they announce no
-bit 2, send none of the three kinds, and close the connection on WATCH and UNWATCH. A peer of
-0.1.21 or older closes the connection on kind `0x10`, `0x11` or `0x12`.
+This section has the frames of [`latest`](operations.md#latest). A `Peer` or `Server` with a
+store announces bit 2. One without a store announces no bit 2 and closes the connection on WATCH
+and UNWATCH. A peer of 0.1.21 or older closes the connection on kind `0x10`, `0x11` or `0x12`.
+Neither gets one of them: a watcher sends a WATCH only after it read a preface with bit 2.
 
 The Python package has one more protocol error, which the core does not know: a VALUE whose body
 is above `Config.max_value` of the watcher.

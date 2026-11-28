@@ -7,12 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.25] - 2026-11-28
+
 ### Added
 
-- `latest` without asyncio: `rulfo.Store` holds one value for each key, with a version.
-  `PeerState.watch` asks the other side for a key, and `PeerState(store=...)` with `send_due`
-  answers. `Config.max_watches`, `Config.max_watched` and `Config.max_value` are the limits.
-  `Peer` and `Server` do not have `latest` yet.
+- `latest`, the newest value of a key. A `Peer` or `Server` with `store=rulfo.Store()` holds
+  values: `put` and `remove` change them and never wait. The other side calls `watch(key)` and
+  gets a `rulfo.Watch`: the value of now, then each newer one. A slow watcher skips values and
+  ends on the newest. Guide: [Latest value](https://cardona-oss.gitlab.io/rulfo/latest/).
+- `Server.watch(name, key)` watches a key that a client holds.
+- A watch stays open across reconnects. `Watch.live` says whether the value arrived on the
+  connection of now.
+- `Config.max_watches`, `Config.max_watched` and `Config.max_value` are the limits of a
+  connection. `Store(max_keys, max_bytes, max_value)` are the limits of a store.
+- `latest` without asyncio: `PeerState.watch` asks the other side for a key, and
+  `PeerState(store=...)` with `send_due` answers. `PeerState.holds_values` says whether the
+  other side answers a WATCH.
+
+### Changed
+
+- A `Peer` allocates about 3.5 KB more for its watches: about 238 KB with the default `max_ids`,
+  and 240 KB with a store.
+- With rulfo 0.1.21 or earlier on the other side, `Watch.get` raises `rulfo.CallError`, and no
+  new frame is sent.
 
 ## [0.1.21] - 2026-11-28
 

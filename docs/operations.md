@@ -1,8 +1,7 @@
 # Operations
 
-This page lists what a program can ask rulfo to do. `request` and the link check are designed and
-built. `latest` is designed and checked in a model, and not built.
-The bytes are in [Wire format](wire-format.md).
+This page lists what a program can ask rulfo to do. `request`, the link check and `latest` are
+designed and built. The bytes are in [Wire format](wire-format.md).
 
 ## request
 
@@ -161,10 +160,9 @@ Limits:
 
 ## latest
 
-`latest` is designed and checked in a [model](model.md#latest). The C core, `PeerState` and
-`Store` have it, and a [test replays the model](model.md#the-replay) on them. `Peer` and `Server`
-do not have it yet: they send none of its frames, and a WATCH that reaches them is a protocol
-error.
+`latest` is checked in a [model](model.md#latest), and a
+[test replays the model](model.md#the-replay) on `PeerState` and `Store`. In Python it is `put`,
+`remove` and `watch` of `Peer` and `Server`: see the [guide](latest.md).
 
 A holder has a store: for each key at most one value, with a version. A watcher asks for a key and
 gets the newest value, now and after each change. Each side of a connection can be a holder, a
@@ -235,21 +233,21 @@ Limits:
   connection ends, and after a reconnect it gets the value of that moment.
 - "Live" says that the value came on this connection. It does not say that the holder has no newer
   one.
-- A peer without the values bit (0.1.21 and older) gets no WATCH. The watch stays open and is
-  never live.
+- A peer without the values bit gets no WATCH: a `Peer` or `Server` without a store, and rulfo
+  0.1.21 and older. The watch stays open and is never live on that connection. `Watch.get`
+  raises `CallError`.
 - Nobody tells the program who watches. There is no "last watcher left" event.
 
 ## Planned and not planned
 
-`request` and the link check are built. `latest` is built in the C core, in `PeerState` and in
-`Store`, and not yet in `Peer` and `Server`.
+`request`, the link check and `latest` are built.
 `work` has no frames, rules or model yet. A rule is written and checked in a model before its
 code.
 
 | Need | Covered by | What it states |
 |---|---|---|
 | Request and reply, a query, a batch with an acknowledgement | `request`, built | One of the four outcomes. |
-| The newest value of a key, state pushed to many parties | [`latest`](#latest), built without `Peer` and `Server` | A watcher that stays connected ends with the newest version of each key. On one connection versions never go back. Values in between can be skipped. Memory is one value for each key. |
+| The newest value of a key, state pushed to many parties | [`latest`](#latest), built | A watcher that stays connected ends with the newest version of each key. On one connection versions never go back. Values in between can be skipped. Memory is one value for each key. |
 | Learn that the other side is gone | a link check (PING), built | "Gone" is reported only after the connection ended, or stayed silent for longer than a limit. |
 | A task for one of several workers (PUSH/PULL) | `work`, waits for a program that needs it | A task is offered until it is acknowledged, so it can run twice. |
 

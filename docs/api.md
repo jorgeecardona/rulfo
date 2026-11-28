@@ -2,7 +2,8 @@
 
 Every public name of `rulfo`, from the docstrings. Start with `Peer` for one remote party and
 `Server` for many. The guide pages explain how to use them: [Peer](python.md),
-[Server](server.md), [Transports](transports.md), [Errors](errors.md), [Testing](testing.md).
+[Latest value](latest.md), [Server](server.md), [Transports](transports.md),
+[Errors](errors.md), [Testing](testing.md).
 
 ## Peer and Server
 
@@ -17,6 +18,12 @@ Every public name of `rulfo`, from the docstrings. Start with `Peer` for one rem
 ::: rulfo.Stream
 
 ::: rulfo.Reply
+
+::: rulfo.Watch
+
+::: rulfo.Store
+
+::: rulfo.Value
 
 ::: rulfo.Outcome
 
@@ -57,14 +64,10 @@ Every public name of `rulfo`, from the docstrings. Start with `Peer` for one rem
 `PeerState` is the logic of `Peer` without I/O and without a clock. `receive` and `poll`
 return the events below.
 
-`PeerState` also has [`latest`](operations.md#latest), which `Peer` and `Server` do not have yet:
-a watcher calls `watch`, and a holder passes a `Store` and calls `send_due`.
+For [`latest`](latest.md), a watcher calls `watch`, and a holder passes a `Store` and calls
+`send_due` while `due` is not 0 and its transport has room.
 
 ::: rulfo.PeerState
-
-::: rulfo.Store
-
-::: rulfo.Value
 
 ::: rulfo.WatchState
 

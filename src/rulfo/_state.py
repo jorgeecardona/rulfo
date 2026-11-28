@@ -205,6 +205,14 @@ class PeerState:
         return self.config.ping > 0 and bool(theirs & lib.RF_CAP_LINK_CHECK)
 
     @property
+    def holds_values(self) -> bool:
+        """Whether the other side answers a WATCH: its preface has the values bit.
+
+        False without a connection and before the other side's first bytes arrived.
+        """
+        return bool(lib.rf_capabilities(self._peer) & lib.RF_CAP_VALUES)
+
+    @property
     def open_requests(self) -> int:
         """Requests of this side without an outcome."""
         return len(self._open)

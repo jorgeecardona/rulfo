@@ -81,6 +81,7 @@ plugins:
           - index.md
           - quickstart.md
           - python.md
+          - latest.md
           - server.md
           - transports.md
           - errors.md
@@ -97,6 +98,7 @@ nav:
   - Guide:
     - Quickstart: quickstart.md
     - Peer: python.md
+    - Latest value: latest.md
     - Server: server.md
     - Transports: transports.md
     - Errors: errors.md

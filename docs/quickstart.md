@@ -136,6 +136,7 @@ error is the one Linux gives.
 ## Next
 
 - [Peer](python.md): outcomes, handlers, the reconnect loop, limits.
+- [Latest value](latest.md): the newest value of a key, pushed to the other side.
 - [Server](server.md): many clients, a token check, TLS, shutdown.
 - [Transports](transports.md): TCP, unix sockets, WebSockets, your own.
 - [Errors](errors.md): every exception and what to do.

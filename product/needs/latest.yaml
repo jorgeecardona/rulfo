@@ -1,0 +1,39 @@
+who: developer who keeps state in one Python process that other processes need
+
+needs:
+
+  - id: RF-12
+    text: >
+      When one process has a value that another process needs, the developer can put the newest
+      value of a key, and the other process gets it now, after each change and after a reconnect.
+    sources:
+      - {kind: assumption, date: 2026-11-28, locator: "docs/operations.md#latest"}
+    proofs:
+      - "test:tests/test_latest.py::test_a_watch_gets_the_value_of_now_and_then_each_change"
+      - "test:tests/test_latest.py::test_a_watch_is_not_live_without_a_connection_and_gets_the_newest_after"
+      - "test:tests/test_latest.py::test_a_second_connection_with_the_same_name_takes_the_watches_over"
+      - "test:tests/test_latest_conformance.py::test_peer_state_and_store_replay_the_latest_model"
+      - "test:tests/test_examples.py::test_the_latest_example_prints_what_the_page_shows"
+
+  - id: RF-13
+    text: >
+      When a watcher is slow or reads nothing, the developer can go on changing values without
+      a wait, with at most one value in memory for that watcher and no delay for other clients.
+    sources:
+      - {kind: assumption, date: 2026-11-28, locator: "docs/operations.md#latest"}
+    proofs:
+      - "test:tests/test_latest.py::test_put_never_waits_and_a_stalled_watcher_costs_one_value"
+      - "test:tests/test_latest.py::test_a_party_that_does_not_read_stops_no_other_party"
+      - "test:tests/test_latest.py::test_a_slow_loop_skips_values_and_ends_on_the_newest"
+      - "test:tests/test_latest_model.py::test_a_watcher_that_does_not_read_does_not_hold_back_another"
+
+  - id: RF-14
+    text: >
+      When a server needs the state of one of its clients, the developer can watch a key of that
+      client by name, also before the client connects.
+    sources:
+      - {kind: assumption, date: 2026-11-28, locator: "docs/latest.md#watch-a-client-from-the-server"}
+    proofs:
+      - "test:tests/test_latest.py::test_aclose_of_a_server_ends_its_watches"
+      - "test:tests/test_latest.py::test_a_server_keeps_a_party_with_a_watch_and_drops_an_idle_one"
+      - "test:tests/test_examples.py::test_the_latest_status_example_prints_what_the_page_shows"

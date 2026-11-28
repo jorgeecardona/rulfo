@@ -186,7 +186,11 @@ class StreamStalled(RulfoError):  # noqa: N818
 
 
 class CallError(RulfoError):
-    """A call that is not valid now. ``status`` is the name of the core status."""
+    """A call that is not valid now.
+
+    ``status`` is the name of the core status. For a ``Watch`` that cannot give a value it is
+    a sentence that says why.
+    """
 
     def __init__(self, status: str) -> None:
         super().__init__(status)

@@ -31,7 +31,9 @@ one or many replies, in order, and then one outcome: `completed`, `busy`, `expir
 Use it between two services, or between a service and its workers, when the caller must know
 what happened to each request: it ran, it did not run, or that is unknown.
 
-Status: early. Only the `request` operation and the link check are built, and the API can change.
+A side can also hold the newest value of a key, and the other side watches it (`latest`).
+
+Status: early. `request`, the link check and `latest` are built, and the API can change.
 
 ## Install
 
@@ -133,7 +135,7 @@ ZeroMQ: it gives you sockets and patterns. Its
 [guide](https://zguide.zeromq.org/docs/chapter4/) builds reliable request and reply as patterns
 in your own program: retries, and detecting a request that arrives twice.
 
-rulfo has these rules built in, for request and reply only:
+rulfo has these rules for request and reply built in:
 
 - The requester sends an open request again after a reconnect, with the same id. The replier
   runs one id at most once while its process lives.
@@ -152,6 +154,9 @@ schema, or a language other than Python. rulfo has none of them.
 - A request stays open across a reconnect. Replies lost in the reconnect are sent again, up to
   a memory limit.
 - Limits with a stated result: a replier at `max_running` refuses with `busy`.
+- The newest value of a key: one side calls `put`, the other calls `watch`. A slow watcher skips
+  values and ends on the newest. Nothing is queued for it. See
+  [Latest value](https://cardona-oss.gitlab.io/rulfo/latest/).
 - A silent connection is closed: each side sends a PING every 10 s and raises `rulfo.Silent`
   after 30 s without a byte.
 - Many clients: `rulfo.Server` keeps one `Peer` for each name, and your program accepts the
@@ -167,9 +172,10 @@ schema, or a language other than Python. rulfo has none of them.
 
 ## Limits
 
-- Only `request` is built. The newest value of a key and a check that the other side is gone
-  are planned, and a work queue waits for a program that needs it: see
+- `request`, the link check and `latest` are built. A work queue waits for a program that
+  needs it: see
   [Operations](https://cardona-oss.gitlab.io/rulfo/operations/#planned-and-not-planned).
+- `latest` keeps one value for each key and has no history. A watcher can skip values.
 - A `Peer` serves one remote party over one connection. `rulfo.Server` keeps one for each name.
 - rulfo does not encrypt or authenticate. Use a transport that does.
 - The body is bytes. rulfo has no serialization and no schema.
@@ -186,6 +192,7 @@ schema, or a language other than Python. rulfo has none of them.
 - [Quickstart](https://cardona-oss.gitlab.io/rulfo/quickstart/): a server and a client as two
   processes, and what a client gets when the server stops during a request
 - Guide: [Peer](https://cardona-oss.gitlab.io/rulfo/python/),
+  [Latest value](https://cardona-oss.gitlab.io/rulfo/latest/),
   [Server](https://cardona-oss.gitlab.io/rulfo/server/),
   [Transports](https://cardona-oss.gitlab.io/rulfo/transports/),
   [Errors](https://cardona-oss.gitlab.io/rulfo/errors/),
