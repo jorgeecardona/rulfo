@@ -378,10 +378,10 @@ def test_a_stream_that_stalls_cancels_its_handler() -> None:
         async with wired({"flood": flood}, client=config) as wire:
             async with wire.client.stream("flood", timeout=LONG) as replies:
                 await anext(replies)
-                await asyncio.sleep(0.2)
+                # The stall cancels the handler. A fixed sleep was too short on a loaded machine.
+                await soon(cancelled.is_set)
                 with pytest.raises(StreamStalled):
                     await anext(replies)
-                await soon(cancelled.is_set)
             await soon(lambda: not wire.server.running)
 
     run(test)
