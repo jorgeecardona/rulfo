@@ -901,7 +901,9 @@ class Peer:
         """Runs after every call of the state: bytes may wait and the next time may differ."""
         link = self._link
         if link is not None and not link.stop.is_set():
-            if self._buffered() > self._unsent_limit():
+            buffered = self._buffered()
+            # The limit is above max_length, and it takes a walk over the open requests.
+            if buffered > self.config.max_length and buffered > self._unsent_limit():
                 link.error = Overloaded("the other side does not take what is sent to it")
                 link.stop.set()
             elif self._state.unsent:
@@ -909,16 +911,27 @@ class Peer:
         self._arm()
 
     def _arm(self) -> None:
-        if self._timer is not None:
-            self._timer.cancel()
-            self._timer = None
+        """Makes sure that the timer fires at the next time of the state, or before it.
+
+        A timer that is set early enough stays: it fires, and the next one is set then. So most
+        calls of the state set no timer.
+        """
         due = self._state.next_time()
         if due is None or self._closed:
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
             return
         # At least 1 ms: a timer that fires a little early must not spin.
         longest = _LONGEST_WAIT_MS if self._pending else _LONGEST_IDLE_WAIT_MS
         wait = min(max(due - self._clock(), 1), longest)
-        self._timer = asyncio.get_running_loop().call_later(wait / 1000, self._on_timer)
+        loop = asyncio.get_running_loop()
+        when = loop.time() + wait / 1000
+        if self._timer is not None:
+            if self._timer.when() <= when:
+                return
+            self._timer.cancel()
+        self._timer = loop.call_at(when, self._on_timer)
 
     def _on_timer(self) -> None:
         self._timer = None

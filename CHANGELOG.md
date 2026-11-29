@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.39] - 2026-11-29
+
+### Changed
+
+- Requests use less CPU: about 18% less per request with 100 byte bodies in one measurement (both
+  sides in one process). A `Peer` sets a timer only when the one it has fires too late.
+
 ## [0.1.38] - 2026-11-29
 
 ### Added

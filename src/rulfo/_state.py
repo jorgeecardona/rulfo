@@ -115,7 +115,7 @@ def _id(request_id: bytes) -> _CData:
 
 def _copy(body: bytes) -> bytes:
     """``body`` as bytes that nothing else can change. An int or a str raises ``TypeError``."""
-    return bytes(memoryview(body))
+    return body if type(body) is bytes else bytes(memoryview(body))
 
 
 def _bytes(data: _CData) -> bytes:
@@ -225,6 +225,8 @@ class PeerState:
         self._peer = made[0]
         self._header = ffi.new("uint8_t[]", lib.RF_HEADER_SIZE)
         self._event = ffi.new("rf_event *")
+        self._used = ffi.new("size_t *")  # scratch memory of the core calls, made once
+        self._chunk = ffi.new("uint8_t[]", 256)
         self._in = bytearray()
         self._out = bytearray()
         self._ready = False
@@ -334,7 +336,7 @@ class PeerState:
         events: list[Event] = []
         self._in += data
         buffer = ffi.from_buffer("uint8_t[]", self._in)
-        used = ffi.new("size_t *")
+        used = self._used
         offset = 0
         try:
             while True:
@@ -672,7 +674,7 @@ class PeerState:
 
     def _flush(self) -> None:
         """Moves the frames the core made behind the bytes that already wait."""
-        chunk = ffi.new("uint8_t[]", 256)
+        chunk = self._chunk
         while count := lib.rf_output(self._peer, chunk, len(chunk)):
             self._out += ffi.buffer(chunk, count)
 

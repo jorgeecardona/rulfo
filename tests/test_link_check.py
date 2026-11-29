@@ -100,7 +100,7 @@ def test_an_idle_peer_sleeps_for_a_step_and_one_with_a_request_for_a_second() ->
         assert wait() <= 1
         gate.open.set()
         await asking
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(1.05)  # the timer of the request fires once more
         assert wait() > 1
         await client.aclose()
         await server.aclose()
@@ -314,5 +314,28 @@ def test_a_silent_party_leaves_the_server() -> None:
             result = await server.request("a", "echo", timeout=5)
             assert result.outcome is Outcome.UNROUTABLE
         await asyncio.gather(talking, return_exceptions=True)
+
+    run(test)
+
+
+def test_requests_do_not_set_a_timer_each() -> None:
+    async def test() -> None:
+        server = Peer(handlers={"gate": echo})
+        client = Peer()
+        near, far = memory_pair()
+        tasks = [asyncio.create_task(client.serve(near)), asyncio.create_task(server.serve(far))]
+        await client.wait_connected()
+        timers: dict[Peer, list[object]] = {client: [], server: []}
+        for _ in range(100):
+            await client.request("gate", timeout=60)
+            for peer, seen in timers.items():
+                timer = peer._timer  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+                if timer not in seen:
+                    seen.append(timer)
+        # One for the open requests, set again about once a second, and one idle one.
+        assert [len(seen) <= 5 for seen in timers.values()] == [True, True], timers
+        await client.aclose()
+        await server.aclose()
+        await asyncio.gather(*tasks)
 
     run(test)
