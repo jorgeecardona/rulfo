@@ -28,6 +28,7 @@ from rulfo import (
 )
 from rulfo.testing import memory_pair
 from test_peer_asyncio import Gate, run, until, wired
+from test_server import clock
 
 REQUEST, REPLY, END, STOP = 0x01, 0x02, 0x03, 0x06
 STOP_BIT = 0x08
@@ -439,10 +440,11 @@ def test_a_cancelled_copy_does_not_stop_the_request_that_another_process_takes_o
 
     async def test() -> None:
         gate = Gate()
-        worker = Peer(handlers={"gate": gate})
-        first, second = Peer(), Peer()
+        # One clock for the three: the test sets the deadline on it.
+        worker = Peer(handlers={"gate": gate}, clock=clock)
+        first, second = Peer(clock=clock), Peer(clock=clock)
         request_id = os.urandom(16)
-        deadline = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000 + 5000
+        deadline = clock() + 5000
         tasks: list[asyncio.Task[None]] = []
 
         async def join(requester: Peer) -> None:
