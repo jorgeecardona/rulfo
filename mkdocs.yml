@@ -97,6 +97,7 @@ nav:
   - Home: index.md
   - Guide:
     - Quickstart: quickstart.md
+    - Use cases: use-cases.md
     - Peer: python.md
     - Latest value: latest.md
     - Server: server.md
