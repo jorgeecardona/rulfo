@@ -7,13 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.36] - 2026-11-29
+## [0.1.37] - 2026-11-29
 
 ### Added
 
 - In the C core, a store of ids that several peers of one party share: `rf_ids_size`,
   `rf_ids_init` and `rf_peer_init_shared`. A copy that comes to another connection of the party
   does not run again.
+- `Server(party_of=...)`: several names can be one party, for example several processes of one
+  client. A request that a second one sends again does not run twice, and the answer goes to it.
 - `request_copy(..., stop=True)`, on `Peer` and `Server`: cancelling the call cancels the handler
   on the other side, as for `request`. Pass it only when no other process sends the id.
 

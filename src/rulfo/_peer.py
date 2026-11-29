@@ -12,7 +12,7 @@ from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 
-from rulfo._state import PeerState
+from rulfo._state import Ids, PeerState
 from rulfo._store import Store
 from rulfo._transport import Transport
 from rulfo._types import (
@@ -120,6 +120,15 @@ class _Pending:
     behind: int | None = None  # replies that waited when a wait for room ran out
     stalled: bool = False
     left: bool = False  # the block of the Stream ended
+
+
+class Party:
+    """What the ``Peer`` objects of one party share: its ids and the handlers that run for them."""
+
+    def __init__(self, config: Config) -> None:
+        self.ids = Ids.shared(config)
+        self.peers: dict[PeerState, Peer] = {}
+        self.handling: dict[bytes, _Run] = {}
 
 
 class Stream:
@@ -369,11 +378,17 @@ class Peer:
         clock: Callable[[], int] | None = None,
         name: str = "",
         store: Store | None = None,
+        _party: Party | None = None,  # Server sets it, for names that are one party
     ) -> None:
         self.name = name
         self._store = store
         self._calls = 0  # calls of request and request_copy that have not returned
-        self._state = PeerState(config, store=store, on_due=self._on_due)
+        ids = None if _party is None else _party.ids
+        self._state = PeerState(config, store=store, on_due=self._on_due, ids=ids)
+        # The other Peers of the party, found by their state.
+        self._mates: dict[PeerState, Peer] = {} if _party is None else _party.peers
+        if _party is not None:
+            _party.peers[self._state] = self
         self._watches: dict[bytes, _Watching] = {}
         self.config = self._state.config
         self._handlers = dict(handlers or {})
@@ -383,7 +398,8 @@ class Peer:
         self._changed = asyncio.Event()  # set, and replaced, when a waiting call must look again
         self._pending: dict[bytes, _Pending] = {}
         self._running: set[asyncio.Task[None]] = set()
-        self._handling: dict[bytes, _Run] = {}  # the handler that runs for each request id
+        # The handler that runs for each request id, one dict for the Peers of a party.
+        self._handling: dict[bytes, _Run] = {} if _party is None else _party.handling
         self._timer: asyncio.TimerHandle | None = None
         self._closed = False
         # Server sets it: called when the connection can be used, and when it is gone.
@@ -1056,19 +1072,33 @@ class Peer:
                 self._state.give_up(request_id)
             self._after()
 
+    def _newest(self, request_id: bytes) -> Peer:
+        """The ``Peer`` of this party that got the newest copy of a request: it answers it."""
+        return self._mates.get(self._state.newest(request_id), self)
+
+    def _answer(self, request_id: bytes, call: Callable[[PeerState], None]) -> None:
+        """Makes ``call`` on the state of the ``Peer`` that answers a request, and sends."""
+        answers = self._newest(request_id)
+        call(answers._state)  # noqa: SLF001 -- a Peer of the same party
+        answers._after()  # noqa: SLF001
+
     def _answer_failure(self, request: Request, error: Exception, *, replied: bool) -> None:
         """Refuses a request whose handler raised ``Busy``, and reports any other error."""
         if isinstance(error, Busy) and not replied:
-            self._state.refuse(request.id)
+            self._answer(request.id, lambda state: state.refuse(request.id))
             return
         _log.error("the handler of %r failed", request.key, exc_info=error)
         message = f"{type(error).__name__}: {error}".encode(errors="replace")
-        self._state.reply(request.id, message[: self.config.max_length], error=True)
-        self._state.end(request.id)
+
+        def tell(state: PeerState) -> None:
+            state.reply(request.id, message[: self.config.max_length], error=True)
+            state.end(request.id)
+
+        self._answer(request.id, tell)
 
     async def _reply(self, request_id: bytes, run: _Run, body: bytes, *, error: bool) -> None:
         """Sends one reply of a handler: what ``Request.reply`` does."""
-        await self._drain()
+        await self._newest(request_id)._drain()  # noqa: SLF001
         if run.done:
             msg = "the handler of this request has finished"
             raise RuntimeError(msg)
@@ -1077,9 +1107,8 @@ class Peer:
             # loop a turn here: a dropped reply waits for no room.
             await asyncio.sleep(0)
             return
-        self._state.reply(request_id, body, error=error)
+        self._answer(request_id, lambda state: state.reply(request_id, body, error=error))
         run.replies += 1
-        self._after()
 
     async def _handle(self, handler: Handler, event: RequestReceived, run: _Run) -> None:
         """Runs a handler, and ends its request in the way that matches how it finished."""
@@ -1109,7 +1138,7 @@ class Peer:
             if limit.expired():  # the handler kept running through its cancellation
                 self._state.give_up(request.id)
             else:
-                self._state.end(request.id)
+                self._answer(request.id, lambda state: state.end(request.id))
         finally:
             run.done = True
             self._after()

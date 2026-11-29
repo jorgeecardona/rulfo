@@ -174,6 +174,34 @@ busy
 - Nothing is queued. When every worker is busy, the outcome is `busy`, and your program decides
   when to try again.
 
+## One party with several processes
+
+Give `party_of` when several processes of one client connect at the same time, each with its own
+name, and one of them may send a request again that another one sent. This fragment needs your
+handlers:
+
+```python
+def party_of(name: str) -> str:
+    return name.rsplit("-", 1)[0]  # "api-1" and "api-2" are the party "api"
+
+
+server = rulfo.Server(handlers=handlers, party_of=party_of)
+```
+
+- Names with one result share the ids they sent. A request that `api-2` sends again with the id
+  of `api-1` does not run twice.
+- The answer goes to the name that sent the newest copy: the stored replies, the later ones and
+  the end.
+- `request_copy(..., stop=True)` from that name cancels the handler.
+- Every process of a party can read the stored replies of its requests and stop them. Give two
+  names one result only when that is right, and check the names.
+- `max_ids` and `replay_bytes` count for the party. `max_running` counts for each name.
+- The ids of a party take about 280 KB of memory once, and each name about 11 KB more.
+- The `Peer` objects of a party are kept while one of its ids is kept.
+- `party_of` must give the same result for a name every time. It can be called before the name
+  connects.
+- Several server processes share nothing: all names of a party must reach one of them.
+
 ## What Server does not have
 
 - No listener. Your program calls `asyncio.start_server` or its web framework.

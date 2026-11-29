@@ -10,7 +10,7 @@ import os
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 
-from rulfo._peer import Handler, Peer, Stream, Watch, check_request, ended_stream, timeout_ms
+from rulfo._peer import Handler, Party, Peer, Stream, Watch, check_request, ended_stream, timeout_ms
 from rulfo._store import Store
 from rulfo._transport import Transport
 from rulfo._types import Config, Outcome, PeerClosed, Result
@@ -22,6 +22,7 @@ _ID_SIZE = 16  # bytes of a request id
 @dataclass(eq=False)
 class _Party:
     peer: Peer
+    shared: str | None = None  # what ``party_of`` gave for the name
     serving: int = 0  # calls of serve that have not returned
 
 
@@ -48,12 +49,19 @@ class Server:
             as a JSON list, sorted. A party watches it to see who is connected. Makes a
             ``Store`` when ``store`` is not given.
 
+        party_of: Gives for a name the party it belongs to. Names with the same result are one
+            party with several processes: they share the ids it sent, so a request that a
+            second process sends again does not run twice, and its answer goes to that one. It
+            must give the same result for a name every time. Without it each name is a party of
+            its own. A name of another party can read the stored replies of a request and stop
+            it, so give one result only to processes that may.
+
     Raises:
         ValueError: A ``store`` whose ``max_value`` is above ``Config.max_length``, or a
             ``presence_key`` that the store does not take.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         *,
         handlers: Mapping[str, Handler] | None = None,
@@ -61,6 +69,7 @@ class Server:
         clock: Callable[[], int] | None = None,
         store: Store | None = None,
         presence_key: str | None = None,
+        party_of: Callable[[str], str] | None = None,
     ) -> None:
         self.config = config or Config()
         if presence_key is not None and store is None:
@@ -73,6 +82,8 @@ class Server:
         self._handlers = dict(handlers or {})
         self._clock = clock
         self._parties: dict[str, _Party] = {}
+        self._party_of = party_of
+        self._shared: dict[str, Party] = {}  # for each result of ``party_of`` that has a Peer
         self._closed = False
         self._offered: dict[str, str] = {}  # for each key: who request_one offered to last
         self._presence_key = presence_key
@@ -108,7 +119,11 @@ class Server:
             await transport.close()
             raise PeerClosed
         self._drop_idle()
-        party = self._party(name)
+        try:
+            party = self._party(name)
+        except BaseException:  # ``party_of`` raised, or there is no memory
+            await transport.close()
+            raise
         party.serving += 1
         try:
             await party.peer.serve(transport)
@@ -275,7 +290,7 @@ class Server:
             )
         finally:
             if party.serving == 0 and party.peer.idle and self._parties.get(name) is party:
-                del self._parties[name]
+                self._forget(name)
 
     def put(self, key: str, body: bytes) -> int:
         """Sets the value of ``key`` for every party and returns its version. It never waits.
@@ -316,7 +331,7 @@ class Server:
             return self._party(name).peer.watch(key)
         except BaseException:
             if not known:  # a Peer made for a watch that did not start is of no use
-                self._parties.pop(name, None)
+                self._forget(name)
             raise
 
     def _held(self) -> Store:
@@ -340,12 +355,15 @@ class Server:
         ]
         for name, peer, waits in closing:
             await peer._wait_closed(waits)  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
-            self._parties.pop(name, None)
+            self._forget(name)
 
     def _party(self, name: str) -> _Party:
         party = self._parties.get(name)
         if party is None:
+            of = None if self._party_of is None else self._party_of(name)
+            shared = None if of is None else self._shared.get(of) or Party(self.config)
             peer = Peer(
+                _party=shared,
                 handlers=self._handlers,
                 config=self.config,
                 clock=self._clock,
@@ -353,8 +371,20 @@ class Server:
                 store=self._store,
             )
             peer._connection_changed = self._changed_connection  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
-            party = self._parties[name] = _Party(peer)
+            if of is not None and shared is not None:
+                self._shared[of] = shared
+            party = self._parties[name] = _Party(peer, of)
         return party
+
+    def _forget(self, name: str) -> None:
+        """Drops the ``Peer`` of ``name``, and what its party shares when it was the last one."""
+        party = self._parties.pop(name, None)
+        if party is None or party.shared is None:
+            return
+        shared = self._shared[party.shared]
+        del shared.peers[party.peer._state]  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
+        if not shared.peers:
+            del self._shared[party.shared]
 
     def _changed_connection(self) -> None:
         """Calls ``_announce`` once for all connections that change in one turn of the loop.
@@ -383,4 +413,4 @@ class Server:
     def _drop_idle(self) -> None:
         for name, party in list(self._parties.items()):
             if party.serving == 0 and party.peer.idle:
-                del self._parties[name]
+                self._forget(name)

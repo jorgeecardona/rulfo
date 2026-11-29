@@ -94,7 +94,8 @@ A STOP stops nothing in these cases, and the handler then runs to its end or to 
 - The replier has no stop bit: rulfo 0.1.26 and older.
 - The connection ends before the replier reads the STOP.
 - The replier reads the STOP before the copy. One `rf_peer` reads one connection at a time, so
-  this needs a replier that reads a closed connection after a newer one.
+  this needs a replier that reads a closed connection after a newer one, or a party with several
+  connections to one store of ids.
 - The party has several processes. The STOP reaches the one that has the connection now.
 
 More limits:
@@ -141,8 +142,11 @@ Limits:
   does not run, and the outcome is `expired`.
 - A replier that restarts forgets its ids, and can run a copy again. The requester can then get
   replies of both runs in one `completed` outcome. Storing ids on disk is not designed yet.
-- Every copy of an id must reach the store that holds it. In the C core that is one `rf_peer` for
-  one remote party, also when that party has several processes.
+- Every copy of an id must reach the store that holds it. In the C core a store belongs to one
+  `rf_peer`, or is an `rf_ids` that the peers of one party share. In Python,
+  [`Server(party_of=...)`](server.md#one-party-with-several-processes) shares it.
+- A store stays in its process. Several replier processes behind one address have one store each,
+  and a copy that reaches another process runs again.
 
 What a replier that crashed looks like to the requester: no end arrives, and the outcome is
 `expired`.

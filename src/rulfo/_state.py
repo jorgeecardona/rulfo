@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import heapq
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from rulfo._core import ffi, lib
@@ -59,6 +59,46 @@ class _Taken:
     replies: list[tuple[int, bytes]] | None
     size: int = 0
     stopped: bool = False  # a STOP was read: the core keeps the id also after a refusal
+
+
+@dataclass(eq=False)
+class Ids:
+    """The ids a replier keeps, with the stored replies: of one ``PeerState``, or of several.
+
+    ``core`` is the store of the C core that they share. None: each ``PeerState`` has its ids
+    inside its own memory, and this object is its alone.
+    """
+
+    core: _CData = None
+    memory: _CData = None  # what ``core`` points into
+    taken: dict[bytes, _Taken] = field(default_factory=dict[bytes, _Taken])
+    stored: int = 0  # bytes counted for replies kept to be sent again
+    # A heap of (deadline, id) with stored replies.
+    free_at: list[tuple[int, bytes]] = field(default_factory=list[tuple[int, bytes]])
+    # The PeerState that got the newest copy of each id: it sends the rest of the answer.
+    newest: dict[bytes, PeerState] = field(default_factory=dict[bytes, "PeerState"])
+
+    @classmethod
+    def shared(cls, config: Config) -> Ids:
+        """A store for the ``PeerState`` objects of one party, with ``config.max_ids`` ids."""
+        settings = _config(config, holds=False)
+        size = lib.rf_ids_size(settings)
+        if size == 0:
+            msg = f"a setting is out of range: {config}"
+            raise ValueError(msg)
+        memory = _allocate(size)
+        made = ffi.new("rf_ids **")
+        status = lib.rf_ids_init(memory, size, settings, made)
+        if status != lib.RF_OK:
+            raise _fail(status)
+        return cls(made[0], memory)
+
+
+def _allocate(size: int) -> _CData:
+    memory = lib.malloc(size)
+    if memory == ffi.NULL:
+        raise MemoryError
+    return ffi.gc(memory, lib.free, size)
 
 
 def _fail(status: int) -> Exception:
@@ -144,6 +184,7 @@ class PeerState:
     Args:
         config: The settings.
         store: The values this side holds for the other party. Many ``PeerState`` can share one.
+        ids: Used by ``Server``: the ids that the ``PeerState`` objects of one party share.
         on_due: Called each time a watch is marked as due: inside ``Store.put`` and
             ``Store.remove``, and inside ``receive`` for a WATCH. It must not raise.
 
@@ -158,22 +199,26 @@ class PeerState:
         *,
         store: Store | None = None,
         on_due: Callable[[], None] | None = None,
+        ids: Ids | None = None,
     ) -> None:
         self.config = config or Config()
         if store is not None and store.max_value > self.config.max_length:
             msg = f"max_value of the store ({store.max_value}) is above max_length"
             raise ValueError(msg)
         settings = _config(self.config, holds=store is not None)
+        if ids is not None:
+            settings.max_ids = 0  # they are in the shared store
         size = lib.rf_peer_size(settings)
         if size == 0:
             msg = f"a setting is out of range: {self.config}"
             raise ValueError(msg)
-        memory = lib.malloc(size)
-        if memory == ffi.NULL:
-            raise MemoryError
-        self._memory = ffi.gc(memory, lib.free, size)
+        self._memory = _allocate(size)
         made = ffi.new("rf_peer **")
-        status = lib.rf_peer_init(self._memory, size, settings, made)
+        if ids is None:
+            status = lib.rf_peer_init(self._memory, size, settings, made)
+        else:
+            status = lib.rf_peer_init_shared(self._memory, size, settings, ids.core, made)
+        self._ids = ids or Ids()
         if status != lib.RF_OK:
             raise _fail(status)
         self._peer = made[0]
@@ -183,9 +228,6 @@ class PeerState:
         self._out = bytearray()
         self._ready = False
         self._open: dict[bytes, _Open] = {}
-        self._taken: dict[bytes, _Taken] = {}
-        self._stored = 0
-        self._free_at: list[tuple[int, bytes]] = []  # a heap of (deadline, id) with stored replies
         self._values = store
         self._on_due = on_due
         self._watches: dict[bytes, WatchState] = {}  # the open watches of this side
@@ -234,7 +276,7 @@ class PeerState:
 
         Dropping an idle object loses nothing.
         """
-        held = self._open or self._taken or self._watches
+        held = self._open or self._ids.taken or self._watches
         return not held and not lib.rf_stops_waiting(self._peer)
 
     @property
@@ -267,7 +309,7 @@ class PeerState:
     @property
     def stored_bytes(self) -> int:
         """Memory counted for replies kept to be sent again."""
-        return self._stored
+        return self._ids.stored
 
     def connected(self, now: int) -> None:
         """Starts a connection. Bytes of an earlier one are dropped."""
@@ -321,9 +363,9 @@ class PeerState:
             self._flush()
         self._flush()  # a call that gives no event can still queue a PING
         # Past the deadline the requester drops every reply: the stored ones have no use.
-        while self._free_at and self._free_at[0][0] <= now:
-            _, request_id = heapq.heappop(self._free_at)
-            taken = self._taken.get(request_id)
+        while self._ids.free_at and self._ids.free_at[0][0] <= now:
+            _, request_id = heapq.heappop(self._ids.free_at)
+            taken = self._ids.taken.get(request_id)
             if taken is not None and taken.deadline <= now:
                 self._unstore(taken)
         return events
@@ -331,12 +373,12 @@ class PeerState:
     def next_time(self) -> int | None:
         """When to call ``poll`` next. A time that has passed means now. None: nothing is due."""
         core = lib.rf_next_time(self._peer)
-        while self._free_at:
-            deadline, request_id = self._free_at[0]
-            taken = self._taken.get(request_id)
+        while self._ids.free_at:
+            deadline, request_id = self._ids.free_at[0]
+            taken = self._ids.taken.get(request_id)
             if taken is not None and taken.replies is not None and taken.deadline == deadline:
                 return min(core, deadline)
-            heapq.heappop(self._free_at)
+            heapq.heappop(self._ids.free_at)
         return None if core == _NEVER else core
 
     def data_to_send(self) -> bytes:
@@ -448,7 +490,7 @@ class PeerState:
         status = lib.rf_end(self._peer, _id(request_id)[0], self._header)
         if status not in (lib.RF_OK, lib.RF_OFFLINE, lib.RF_DROPPED):
             raise _fail(status)
-        taken = self._taken.get(request_id)
+        taken = self._ids.taken.get(request_id)
         if taken is not None:
             self._unstore(taken)
 
@@ -466,7 +508,7 @@ class PeerState:
         status = self._write(lambda header: lib.rf_refuse(self._peer, ident[0], flag, header))
         if status not in (lib.RF_OK, lib.RF_DROPPED):
             raise _fail(status)
-        taken = self._taken.get(request_id)
+        taken = self._ids.taken.get(request_id)
         if taken is not None and taken.stopped:
             self._unstore(taken)
         else:
@@ -731,47 +773,58 @@ class PeerState:
 
     def _stopped(self, request_id: bytes, events: list[Event]) -> None:
         """The requester stopped waiting: nothing is sent again for the id (rule 18)."""
-        taken = self._taken.get(request_id)
+        taken = self._ids.taken.get(request_id)
         if taken is not None:
             taken.stopped = True
             self._unstore(taken)
         events.append(StopReceived(request_id))
 
+    def newest(self, request_id: bytes) -> PeerState:
+        """The ``PeerState`` that got the newest copy of a received request.
+
+        It is this one, unless several share their ids: then ``reply``, ``end`` and ``refuse``
+        are called on that one, because the requester reads nothing from the others.
+        """
+        return self._ids.newest.get(request_id, self)
+
     def _take(self, request_id: bytes, deadline: int) -> None:
+        self._ids.newest[request_id] = self
         storing = self.config.replay_bytes > 0
-        self._taken[request_id] = _Taken(deadline, [] if storing else None)
+        self._ids.taken[request_id] = _Taken(deadline, [] if storing else None)
 
     def _store(self, request_id: bytes, flags: int, body: bytes) -> None:
-        taken = self._taken[request_id]
+        taken = self._ids.taken[request_id]
         if taken.replies is None:
             return
         cost = lib.RF_HEADER_SIZE + len(body)
         if (
             taken.size + cost > self.config.replay_bytes_per_request
-            or self._stored + cost > self.config.replay_bytes
+            or self._ids.stored + cost > self.config.replay_bytes
         ):
             # A replay starts at reply 0, so a part of the replies is of no use.
             self._unstore(taken)
             return
         if not taken.replies:  # the first stored reply: there is something to free later
-            heapq.heappush(self._free_at, (taken.deadline, request_id))
+            heapq.heappush(self._ids.free_at, (taken.deadline, request_id))
         taken.replies.append((flags, body))
         taken.size += cost
-        self._stored += cost
+        self._ids.stored += cost
 
     def _unstore(self, taken: _Taken) -> None:
-        self._stored -= taken.size
+        self._ids.stored -= taken.size
         taken.size = 0
         taken.replies = None
 
     def _drop_taken(self, request_id: bytes) -> None:
-        taken = self._taken.pop(request_id, None)
+        self._ids.newest.pop(request_id, None)
+        taken = self._ids.taken.pop(request_id, None)
         if taken is not None:
             self._unstore(taken)
 
     def _send_again(self, request_id: bytes) -> None:
         """Sends every stored reply and the end, or nothing when they are not stored."""
-        taken = self._taken.get(request_id)
+        self._ids.newest[request_id] = self  # a repeat: the requester is on this connection now
+        taken = self._ids.taken.get(request_id)
         if taken is None or taken.replies is None:
             return
         ident = _id(request_id)

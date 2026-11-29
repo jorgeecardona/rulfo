@@ -168,7 +168,7 @@ schema, or a language other than Python. rulfo has none of them.
 - One task for one of several workers: `Server.request_one` passes a task on when a worker is
   busy, and runs it at most once.
 - A request that a second process can take over: `request_copy` sends an id and a deadline that you
-  stored.
+  stored. With `Server(party_of=...)` each of those processes can have its own name.
 - Any ordered byte stream: TCP and unix sockets with `rulfo.StreamTransport`, and a memory
   transport for tests. Two WebSocket adapters to copy are in
   [Transports](https://cardona-oss.gitlab.io/rulfo/transports/).

@@ -150,6 +150,9 @@ It does not replay:
 - Two requests at once. The model has one id, so it does not check that a reply goes to the
   right request.
 - A replier that restarts after a crash with an empty store of ids.
+- Two connections of one party that are live at the same time, with one store of ids
+  (`Server(party_of=...)`). The model has one current connection for each replier. The tests in
+  `tests/test_party.py` and in `core/tests/test_replier.c` check the code.
 - Why a replier refuses. The model has refusals that can happen to any copy, not a store with a
   size or a longest deadline.
 - A replier that restarts and then refuses a request that it ran before the restart.

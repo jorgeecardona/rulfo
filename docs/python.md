@@ -278,9 +278,10 @@ result = await server.request_copy(
 - Delete the stored request before you report its outcome. If another process can pick it up at
   any time, pass `sent_before=True` in the first call too: otherwise the first process can report
   `unroutable` and the second one still runs the request.
-- All processes must reach the same `Peer` on the other side. A `Server` there needs one name for
-  all of them, and only one of them connected at a time: a second connection with a name replaces
-  the first.
+- All processes must reach the same store of ids on the other side. A `Server` there needs one
+  name for all of them, with one of them connected at a time, or a name for each and
+  [`party_of`](server.md#one-party-with-several-processes). A second connection with a name
+  replaces the first.
 - Pass the clock as `Peer(clock=...)` or `Server(clock=...)`. Two senders may differ by at most
   `keep` minus `handshake`: 55 s with the defaults. rulfo does not check this. Senders that
   differ by more, or a clock that jumps, can make a request run twice.
