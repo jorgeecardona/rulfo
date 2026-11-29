@@ -76,6 +76,14 @@ typedef struct {
     bool stopped[IDS];         /* a known id that got RF_EV_STOP */
     size_t stops;              /* RF_EV_STOP events so far */
     bool stopping[IDS];        /* stopped without a connection: the core may send its STOP */
+    bool bodies;               /* this peer was made with max_bodies above 0 */
+    bool arriving[IDS];        /* a known id whose body comes in chunks and is not complete */
+    uint64_t total[IDS];       /* of that body */
+    uint64_t have[IDS];        /* bytes of it given in events */
+    uint64_t chunked[IDS];     /* of an open request: the length of its body, 0: inline */
+    uint64_t next[IDS];        /* the offset of its next DATA */
+    uint64_t acked[IDS];       /* the number of its newest ACK */
+    uint64_t chunk_on[IDS];    /* the connection whose first ACK was read */
 } world;
 
 static rf_id id_of(uint8_t n) {
@@ -132,7 +140,7 @@ static bool takes_stops(const world *w) {
 
 /* Whether a STOP for `n` must give RF_EV_STOP: the id was taken and has no end (rule 18). */
 static bool can_be_stopped(const world *w, uint8_t n) {
-    return n < IDS && w->known[n] && !w->ended[n] && !w->stopped[n];
+    return n < IDS && w->known[n] && !w->ended[n] && !w->stopped[n] && !w->arriving[n];
 }
 
 static void check_event(world *w, const rf_event *e) {
@@ -235,6 +243,57 @@ static void check_event(world *w, const rf_event *e) {
         }
         w->stops++;
         break;
+    case RF_EV_BODY_START:
+        REQUIRE(w->bodies && w->ready && e->key.len > 0 && e->number < e->total);
+        REQUIRE(e->deadline > w->now || (n < IDS && w->arriving[n]));
+        if (n < IDS) {
+            if (!w->arriving[n]) {
+                /* A new body: a remembered id never starts one. */
+                REQUIRE(!w->known[n] && e->number == 0);
+                w->known[n] = true;
+                w->arriving[n] = true;
+                w->marked[n] = (e->flags & RF_REQUEST_REPEAT) != 0;
+                w->brought[n] = w->connection;
+                w->ended[n] = false;
+                w->stopped[n] = false;
+            } else {
+                /* It goes on, or another body starts from 0. */
+                REQUIRE(e->number == 0 || (e->number == w->have[n] && e->total == w->total[n]));
+            }
+            w->have[n] = e->number;
+            w->total[n] = e->total;
+        }
+        break;
+    case RF_EV_BODY_DATA:
+        REQUIRE(w->bodies && w->ready && e->body.len > 0);
+        if (n < IDS) {
+            REQUIRE(w->arriving[n] && e->number == w->have[n] && e->total == w->total[n]);
+            w->have[n] += e->body.len;
+            REQUIRE(w->have[n] <= w->total[n]);
+            REQUIRE((e->flags == RF_BODY_LAST) == (w->have[n] == w->total[n]));
+            w->arriving[n] = w->have[n] < w->total[n];
+        }
+        break;
+    case RF_EV_BODY_DROPPED:
+        REQUIRE(w->bodies);
+        if (n < IDS) {
+            REQUIRE(w->arriving[n]);
+            w->arriving[n] = false;
+            w->ended[n] = true;
+            w->stopped[n] = true;
+        }
+        break;
+    case RF_EV_BODY_ACK:
+        REQUIRE(w->bodies && n < IDS && w->open[n] && w->chunked[n] > 0);
+        REQUIRE(e->total == w->chunked[n] && e->number <= e->total && w->now < w->deadline[n]);
+        if (w->chunk_on[n] != w->connection) {
+            w->chunk_on[n] = w->connection;
+            w->next[n] = e->number; /* rule C3 */
+        } else {
+            REQUIRE(e->number >= w->acked[n] && e->number <= w->next[n]);
+        }
+        w->acked[n] = e->number;
+        break;
     default:
         break;
     }
@@ -260,7 +319,11 @@ static void read_input(world *w) {
         if (event.kind == RF_EV_WATCH) {
             REQUIRE(event.key.ptr >= in && event.key.ptr + event.key.len <= in + used);
         }
-        if (event.kind == RF_EV_REPLY || event.kind == RF_EV_VALUE) {
+        if (event.kind == RF_EV_BODY_START) {
+            REQUIRE(event.key.ptr >= in && event.key.ptr + event.key.len <= in + used);
+        }
+        if (event.kind == RF_EV_REPLY || event.kind == RF_EV_VALUE ||
+            event.kind == RF_EV_BODY_DATA) {
             REQUIRE(event.body.ptr >= in && event.body.ptr + event.body.len <= in + used);
         }
         check_event(w, &event);
@@ -307,6 +370,7 @@ static void check_output(world *w, size_t cap) {
             REQUIRE(rf_preface_decode(w->sent, size, &capabilities) == RF_OK);
             REQUIRE(((capabilities & RF_CAP_VALUES) != 0) == w->holder);
             REQUIRE((capabilities & RF_CAP_STOP) != 0);
+            REQUIRE(((capabilities & RF_CAP_CHUNKS) != 0) == w->bodies);
             w->preface_sent = true;
         } else {
             rf_header header;
@@ -326,6 +390,8 @@ static void check_output(world *w, size_t cap) {
                 /* Rule 17: one STOP for each, on a connection that can be used. */
                 REQUIRE(n < IDS && w->stopping[n] && takes_stops(w));
                 w->stopping[n] = false;
+            } else if (header.kind == RF_ACK) {
+                REQUIRE(w->bodies && header.flags == 0 && header.body_len == 0);
             } else if (header.kind != RF_CLOCK && header.kind != RF_PING) {
                 REQUIRE(header.kind == RF_END && header.flags == RF_END_BUSY);
                 if (w->clean && n < IDS) {
@@ -343,13 +409,14 @@ static void frame_from(world *w, source *s) {
     uint8_t body[16] = {0};
     rf_frame frame = {0};
     static const uint8_t kinds[] = {RF_REQUEST, RF_REPLY, RF_END,     RF_CLOCK, RF_PING,
-                                    RF_WATCH,   RF_VALUE, RF_UNWATCH, RF_STOP};
+                                    RF_WATCH,   RF_VALUE, RF_UNWATCH, RF_STOP,
+                                    RF_DATA,    RF_ACK};
     frame.kind = kinds[take(s) % sizeof kinds];
     frame.flags = (uint8_t)(take(s) % 4);
     frame.id = id_of((uint8_t)(take(s) % IDS));
     frame.argument = take(s) % 2 ? take(s) % 4 : w->now + take(s);
     if (frame.kind == RF_REQUEST) {
-        frame.flags &= RF_REQUEST_REPEAT;
+        frame.flags &= RF_REQUEST_REPEAT | RF_REQUEST_CHUNKED;
         frame.key = (rf_bytes){.ptr = (const uint8_t *)"k", .len = 1};
     } else if (frame.kind == RF_REPLY) {
         frame.flags &= RF_REPLY_ERROR;
@@ -380,12 +447,36 @@ static void frame_from(world *w, source *s) {
     if (frame.kind == RF_PING) {
         frame.argument = 1 + frame.argument % 16;
     }
+    if (frame.kind == RF_REQUEST && (frame.flags & RF_REQUEST_CHUNKED) != 0) {
+        memset(body, 0, sizeof body);
+        body[0] = (uint8_t)(take(s) % 24);  /* the length, 0 included */
+        body[8] = (uint8_t)(take(s) % 2);   /* the tag */
+        frame.body = (rf_bytes){.ptr = body, .len = sizeof body};
+    }
+    if (frame.kind == RF_DATA || frame.kind == RF_ACK) {
+        frame.flags = take(s) % 8 == 0 ? RF_BODY_REPLY : 0;
+        frame.argument = take(s) % 24;
+        frame.body = (rf_bytes){0};
+        if (frame.kind == RF_DATA) {
+            frame.body = (rf_bytes){.ptr = body, .len = 1 + take(s) % sizeof body};
+        }
+    }
+    if (frame.kind == RF_END && take(s) % 8 == 0) {
+        frame.flags = RF_END_TOO_LARGE;
+        frame.argument = 0;
+    }
     uint8_t out[128];
     size_t written = 0;
     if (rf_frame_encode(&frame, 64, out, sizeof out, &written) != RF_OK) {
         return;
     }
     if (!w->greeted || frame.kind == RF_CLOCK || (frame.kind == RF_PING && !w->linked)) {
+        w->clean = false;
+    }
+    /* Chunks that no peer sent can be a protocol error. */
+    if (frame.kind == RF_DATA || frame.kind == RF_ACK ||
+        (frame.kind == RF_REQUEST && (frame.flags & RF_REQUEST_CHUNKED) != 0) ||
+        (frame.kind == RF_END && frame.flags == RF_END_TOO_LARGE)) {
         w->clean = false;
     }
     uint8_t watch = frame.id.bytes[0];
@@ -419,7 +510,7 @@ static void frame_from(world *w, source *s) {
     bool stops = frame.kind == RF_STOP && w->clean && w->ready && w->in_len == 0;
     bool stoppable = can_be_stopped(w, watch);
     size_t stop_events = w->stops;
-    if (frame.kind == RF_REQUEST && frame.flags == 0) {
+    if (frame.kind == RF_REQUEST && (frame.flags & RF_REQUEST_REPEAT) == 0) {
         w->unmarked[frame.id.bytes[0]]++;
     }
     if (frame.kind == RF_WATCH && w->clean) {
@@ -484,8 +575,10 @@ static void poll_all(world *w) {
 /* A header that the core wrote goes on the wire now: nothing of the core may wait before it. */
 static void expect_header(world *w, const uint8_t *header, uint8_t kind, uint8_t n,
                           rf_header *read) {
-    uint8_t byte;
-    REQUIRE(rf_output(w->peer, &byte, 1) == 0);
+    if (!w->bodies) { /* with bodies, rf_output can make an ACK now: it goes after the header */
+        uint8_t byte;
+        REQUIRE(rf_output(w->peer, &byte, 1) == 0);
+    }
     REQUIRE(rf_header_decode(header, RF_HEADER_SIZE, 64, read) == RF_OK);
     REQUIRE(read->kind == kind && same_id(&read->id, n));
 }
@@ -667,7 +760,7 @@ static void call_reply(world *w, source *s, uint8_t n) {
     memset(header, 0xAA, sizeof header);
     rf_status status = rf_reply(w->peer, id_of(n), take(s) % 80, take(s) % 3, header);
     REQUIRE(w->known[n] || status == RF_ERR_UNKNOWN_ID);
-    if (w->known[n] && w->ended[n]) {
+    if (w->known[n] && (w->ended[n] || w->arriving[n])) {
         REQUIRE(status == RF_ERR_STATE);
     } else if (w->known[n] && w->stopped[n]) {
         /* Rule 18: no reply after the STOP. */
@@ -699,13 +792,110 @@ static void call_again(world *w, source *s, uint8_t n, bool end) {
                            : rf_reply_again(w->peer, id_of(n), take(s) % 4, take(s) % 80,
                                             take(s) % 3, header);
     /* Rule 18: nothing is sent again for a stopped id. */
-    REQUIRE(status != RF_OK || (w->known[n] && !w->stopped[n]));
+    REQUIRE(status != RF_OK || (w->known[n] && !w->stopped[n] && !w->arriving[n]));
     REQUIRE(status == RF_OK || untouched(header));
+}
+
+static void call_chunked(world *w, source *s, uint8_t n) {
+    uint8_t header[RF_HEADER_SIZE];
+    uint8_t offer[RF_OFFER_SIZE];
+    rf_bytes key = {.ptr = (const uint8_t *)"k", .len = 1};
+    uint64_t total = take(s) % 24;
+    uint64_t tag = take(s) % 2;
+    uint64_t deadline = w->now + take(s) % 16;
+    int repeat = take(s) % 2;
+    if (rf_request_chunked(w->peer, id_of(n), key, total, tag, deadline, repeat, w->now, header,
+                           offer) != RF_OK) {
+        return;
+    }
+    REQUIRE(w->bodies && deadline > w->now && total > 0 && w->ready);
+    REQUIRE(offer[0] == total && offer[8] == tag);
+    w->stopping[n] = false;
+    if (!w->open[n]) {
+        w->open[n] = true;
+        w->replies[n] = 0;
+        w->deadline[n] = deadline;
+        w->chunked[n] = total;
+    }
+    REQUIRE(w->chunked[n] == total);
+}
+
+static void call_body_next(world *w, source *s, uint8_t n) {
+    uint8_t header[RF_HEADER_SIZE];
+    memset(header, 0xAA, sizeof header);
+    size_t cap = take(s) % 80;
+    uint64_t offset = 0;
+    size_t len = 0;
+    rf_status status = rf_body_next(w->peer, id_of(n), cap, w->now, &offset, &len, header);
+    if (status != RF_OK) {
+        REQUIRE(untouched(header));
+        return;
+    }
+    /* Rules C3 and C6: after an ACK of this connection, from it, within the window. */
+    REQUIRE(w->open[n] && w->chunked[n] > 0 && w->chunk_on[n] == w->connection);
+    REQUIRE(offset == w->next[n] && len > 0 && len <= cap && len <= 64);
+    REQUIRE(offset + len <= w->chunked[n] && offset + len - w->acked[n] <= RF_WINDOW);
+    rf_header read;
+    expect_header(w, header, RF_DATA, n, &read);
+    REQUIRE(read.argument == offset && read.body_len == len && read.flags == 0);
+    w->next[n] += len;
+}
+
+static void call_body_taken(world *w, source *s, uint8_t n) {
+    uint64_t upto = take(s) % 24;
+    rf_status status = rf_body_taken(w->peer, id_of(n), upto);
+    REQUIRE(status == RF_OK || status == RF_ERR_STATE || status == RF_ERR_UNKNOWN_ID);
+    REQUIRE(status != RF_OK || (w->bodies && upto <= w->have[n]));
+    /* A body that is not complete has its slot. */
+    REQUIRE(!w->arriving[n] || status != RF_ERR_UNKNOWN_ID);
+}
+
+/* A connection with a whole handshake, to a side that takes everything: random greetings and
+ * frames alone rarely come this far. */
+static void join(world *w) {
+    rf_connected(w->peer, w->now);
+    connect(w);
+    uint8_t bytes[RF_PREFACE_SIZE + RF_HEADER_SIZE];
+    rf_preface_encode(RF_CAP_DROPS_REPEATS | RF_CAP_VALUES | RF_CAP_STOP | RF_CAP_CHUNKS, bytes);
+    rf_header clock = {.kind = RF_CLOCK, .argument = w->now};
+    REQUIRE(rf_header_encode(&clock, 0, bytes + RF_PREFACE_SIZE) == RF_OK);
+    w->greeted = true;
+    REQUIRE(put(w, bytes, sizeof bytes));
+    check_output(w, sizeof w->sent);
+    read_input(w);
+    check_output(w, sizeof w->sent);
+}
+
+/* The other side goes on with a body: the next DATA of one that arrives, or an ACK of one that
+ * this side sends. */
+static void go_on(world *w, source *s, uint8_t n) {
+    static const uint8_t bytes[16] = {0};
+    rf_frame frame = {.id = id_of(n)};
+    if (w->arriving[n]) {
+        check_output(w, sizeof w->sent); /* the ACK that says where to go on */
+        uint64_t rest = w->total[n] - w->have[n];
+        size_t len = 1 + take(s) % sizeof bytes;
+        frame.kind = RF_DATA;
+        frame.argument = w->have[n];
+        frame.body = (rf_bytes){.ptr = bytes, .len = len < rest ? len : (size_t)rest};
+    } else if (w->open[n] && w->chunked[n] > 0) {
+        frame.kind = RF_ACK;
+        frame.argument = w->chunk_on[n] == w->connection ? w->next[n]
+                                                          : take(s) % (w->chunked[n] + 1);
+    } else {
+        return;
+    }
+    uint8_t out[128];
+    size_t written = 0;
+    REQUIRE(rf_frame_encode(&frame, 64, out, sizeof out, &written) == RF_OK);
+    w->clean = false;
+    (void)put(w, out, written);
+    read_input(w);
 }
 
 static void call(world *w, source *s) {
     uint8_t header[RF_HEADER_SIZE];
-    uint8_t op = (uint8_t)(take(s) % 20);
+    uint8_t op = (uint8_t)(take(s) % 25);
     uint8_t n = (uint8_t)(take(s) % IDS);
     switch (op) {
     case 0:
@@ -718,7 +908,7 @@ static void call(world *w, source *s) {
         break;
     case 2: { /* the greeting of the other side */
         uint8_t bytes[RF_PREFACE_SIZE + RF_HEADER_SIZE];
-        uint16_t offered = (uint16_t)(take(s) % 16);
+        uint16_t offered = (uint16_t)(take(s) % 32);
         rf_preface_encode(offered, bytes);
         rf_header clock = {.kind = RF_CLOCK, .argument = w->now};
         REQUIRE(rf_header_encode(&clock, 0, bytes + RF_PREFACE_SIZE) == RF_OK);
@@ -778,7 +968,9 @@ static void call(world *w, source *s) {
                 w->open[n] = true;
                 w->replies[n] = 0;
                 w->deadline[n] = deadline;
+                w->chunked[n] = 0;
             }
+            REQUIRE(w->chunked[n] == 0);
         }
         break;
     }
@@ -789,9 +981,12 @@ static void call(world *w, source *s) {
         call_end(w, n);
         break;
     case 11: {
-        rf_status status = rf_refuse(w->peer, id_of(n), (uint8_t)(take(s) % 4), header);
+        uint8_t flag = (uint8_t)(take(s) % 8);
+        rf_status status = rf_refuse(w->peer, id_of(n), flag, header);
         if (status == RF_OK || status == RF_DROPPED) {
             REQUIRE(w->known[n]);
+            REQUIRE(flag != RF_END_TOO_LARGE || w->arriving[n]);
+            w->arriving[n] = false;
             if (w->stopped[n]) {
                 /* Rule 18: a stopped id is kept. */
                 REQUIRE(status == RF_DROPPED && !w->ended[n]);
@@ -827,6 +1022,21 @@ static void call(world *w, source *s) {
     case 19:
         call_refuse(w, n);
         break;
+    case 20:
+        call_chunked(w, s, n);
+        break;
+    case 21:
+        call_body_next(w, s, n);
+        break;
+    case 22:
+        call_body_taken(w, s, n);
+        break;
+    case 23:
+        join(w);
+        break;
+    case 24:
+        go_on(w, s, n);
+        break;
     default: /* 15 */
         if (take(s) % 2 != 0) {
             call_stop(w, n);
@@ -843,8 +1053,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     rf_config_default(&config);
     /* Small tables and buffers, so the full cases are reached often. */
     config.max_length = 64;
-    /* The first byte chooses a peer with or without the link check, and one that holds values
-     * or not. */
+    /* The first byte chooses a peer with or without the link check, one that holds values or
+     * not, and one that takes chunks or not. */
     source s = {.data = data, .len = size};
     uint8_t choice = take(&s);
     bool link_check = choice % 2 != 0;
@@ -856,6 +1066,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     config.max_ids = 2;
     config.max_watches = WATCHES;
     config.max_watched = holder ? WATCHES : 0;
+    bool bodies = (choice & 4) == 0;
+    config.max_bodies = bodies ? 1 : 0;
     config.max_deadline_ms = 200;
     config.handshake_ms = 100;
     config.keep_ms = 100;
@@ -863,7 +1075,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     void *memory = malloc(memory_size);
     REQUIRE(memory != NULL);
     /* Connections count from 1: 0 in `watch_sent` says "not sent". */
-    world w = {.now = 1000, .link_check = link_check, .holder = holder, .connection = 1};
+    world w = {.now = 1000,
+               .link_check = link_check,
+               .holder = holder,
+               .bodies = bodies,
+               .connection = 1};
     REQUIRE(rf_peer_init(memory, memory_size, &config, &w.peer) == RF_OK);
     while (s.len > 0) {
         call(&w, &s);
