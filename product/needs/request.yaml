@@ -149,3 +149,20 @@ needs:
       - "test:tests/test_work_model.py::test_trying_the_next_worker_after_expired_runs_the_task_twice"
       - "test:tests/test_examples.py::test_the_work_example_prints_what_the_page_shows"
 
+  - id: RF-18
+    text: >
+      When the developer has a body that is still being produced, such as live audio, they can
+      send it piece by piece in one request: the other side gets each piece as it arrives, the
+      length is not known at the start, the body has no size limit, and the sender keeps only
+      what is still on the way.
+    sources:
+      - kind: primary
+        who: jorge
+        date: 2026-11-29
+        quote: "could timbre be using rulfo for some of the interactions of audio passing and all the different communications ?"
+      - kind: primary
+        who: jorge
+        date: 2026-11-29
+        quote: "open the rulfo need for streamed bodies"
+      - {kind: secondary, date: 2026-11-29, locator: "docs/model.md#chunks"}
+
