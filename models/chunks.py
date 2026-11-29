@@ -65,11 +65,15 @@ class Rules:
 
 @dataclass(frozen=True)
 class Frame:
-    """A frame to the receiver. ``tag`` names the body, ``offset`` the chunk."""
+    """A frame to the receiver.
+
+    ``tag`` names the body, ``offset`` the chunk. ``marked``: an offer was sent for the id before.
+    """
 
     kind: Kind
     tag: int = 0
     offset: int = 0
+    marked: bool = False
 
 
 @dataclass(frozen=True)
@@ -82,6 +86,8 @@ class World:
     # the sender
     tag: int = 0  # of the body that it has now
     offered: bool = False  # on this connection
+    asked: bool = False  # on some connection
+    ever: bool = False  # by this sender or one before it
     next: int | None = None  # the next chunk to send. None: not known on this connection
     read: int = 0  # the last number it read
     sender_over: bool = False  # deadline, stop or refusal
@@ -149,6 +155,7 @@ def _new_body(rules: Rules) -> Action[World]:
         return replace(
             _ended(rules, w),
             tag=w.tag + 1,
+            asked=False,
             read=0,
             highest=0,
             sender_over=False,
@@ -164,8 +171,9 @@ def _offer(rules: Rules) -> Action[World]:
 
     def apply(w: World) -> World:
         start = None if rules.waits_for_offset else w.read
-        offer = Frame("offer", w.tag)
-        return replace(w, offered=True, next=start, forward=(*w.forward, offer))
+        offer = Frame("offer", w.tag, marked=w.ever)
+        forward = (*w.forward, offer)
+        return replace(w, offered=True, asked=True, ever=True, next=start, forward=forward)
 
     return Action("offer", guard, apply, fair="weak")
 
@@ -222,10 +230,10 @@ def _receive(rules: Rules) -> Action[World]:
     def apply(w: World) -> World:
         frame, rest = w.forward[0], w.forward[1:]
         w = replace(w, forward=rest)
-        if w.receiver_over:  # it says again that it takes nothing, and drops the rest
-            return replace(w, back=(*w.back, REFUSE)) if frame.kind == "offer" else w
-        if frame.kind == "stop":
-            return _over(rules, w)
+        if w.receiver_over:  # it drops what comes for the body
+            return w
+        if frame.kind == "stop":  # of a body that it knows nothing of: dropped
+            return _over(rules, w) if w.kept is not None or w.done else w
         if frame.kind == "offer":
             return _take_offer(rules, w, frame.tag)
         return _take_chunk(rules, w, frame)
@@ -242,8 +250,10 @@ def _refuse(rules: Rules) -> Action[World]:
         return head is not None and head.kind == "offer" and free and w.refusals < rules.refusals
 
     def apply(w: World) -> World:
+        marked = w.forward[0].marked
         w = _over(rules, replace(w, forward=w.forward[1:], refusals=w.refusals + 1))
-        return replace(w, back=(*w.back, REFUSE))
+        # Rule 11 of ``request``: a copy that is marked is not answered with a refusal.
+        return w if marked else replace(w, back=(*w.back, REFUSE))
 
     return Action("refuse", guard, apply)
 
@@ -258,13 +268,16 @@ def _read(w: World) -> World:
 
 
 def _stop(rules: Rules) -> Action[World]:
-    """The program of the sender stops waiting. The STOP can be lost with the connection."""
+    """The program of the sender stops waiting.
+
+    The STOP can be lost. Without a connection none is sent here.
+    """
 
     def guard(w: World) -> bool:
         return w.stops < rules.stops and not w.sender_over
 
     def apply(w: World) -> World:
-        forward = (*w.forward, Frame("stop", w.tag)) if w.up else w.forward
+        forward = (*w.forward, Frame("stop", w.tag)) if w.up and w.asked else w.forward
         return replace(w, sender_over=True, forward=forward, stops=w.stops + 1)
 
     return Action("stop", guard, apply)
@@ -278,8 +291,10 @@ def _sender_deadline(rules: Rules) -> Action[World]:
 
 
 def _receiver_deadline(rules: Rules) -> Action[World]:
+    """The deadline passes for a receiver that holds a part of a body."""
+
     def guard(w: World) -> bool:
-        return rules.deadline and not w.receiver_over
+        return rules.deadline and w.kept is not None and not w.done and not w.receiver_over
 
     return Action("receiver_deadline", guard, lambda w: _over(rules, w))
 

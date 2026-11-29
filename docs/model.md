@@ -2,8 +2,9 @@
 
 This page says what each model proves and what it does not. The models are in `models/`, written
 with [musil](https://pypi.org/project/musil/). The rules they check are in
-[Operations](operations.md). The [chunks](#chunks) and [network](#network) models are designs:
-rulfo does not do what they describe yet, and their rules are on this page.
+[Operations](operations.md). The [chunks](#chunks) and [network](#network) models are designs,
+with their rules on this page. The C core does what [chunks](#chunks) describes, the Python
+package does not yet. Nothing does what [network](#network) describes.
 
 ## request
 
@@ -438,7 +439,7 @@ the worker that ran the task with the rules. It does not replay runs of the mode
 ## chunks
 
 The model is `models/chunks.py`: a large body sent in chunks, which goes on after a reconnect.
-Not built.
+Built in the C core for request bodies (`max_bodies` above 0, not the default).
 
 ### Run it
 
@@ -462,8 +463,10 @@ uv run pytest -q tests/test_chunks_model.py
 6. C6. At most a window of chunks is sent beyond the last number that the sender read.
 7. C7. An offer has a tag that names the body. An offer with another tag drops the chunks held.
 8. C8. At the deadline the sender sends nothing more, and the receiver drops the chunks.
-9. C9. A receiver can refuse an offer, and a sender can stop. Then C8 holds for both. A refusal is
-   said again for each later offer. A STOP can be lost: then the deadline ends the receiver.
+9. C9. A receiver can refuse an offer, and a sender can stop. Then C8 holds for both. As in rule
+   11 of `request`, a refusal answers only the first copy: after a refusal of a later one, and
+   after a lost one, the deadline ends the sender. A STOP can be lost: then the deadline ends the
+   receiver.
 
 ### What it checks
 
@@ -488,7 +491,15 @@ each side. A cut loses what is on the way, in both directions.
 - The window (C6) only limits what is sent: no property says how much memory it takes.
 - Bodies in both directions at once, and two bodies on one connection.
 - That a PING waits for one chunk at most. That is about the order of frames in the send buffer.
-- Two receivers of one id, bytes and any code.
+- Two receivers of one id. `core/tests/test_chunks.c` has two connections that share one store.
+- Bytes, and the Python package, which sends no chunks yet.
+
+### The code
+
+`tests/test_chunks_conformance.py` takes 400 random runs of the model and does each step on two
+peers of the C core: a chunk is one DATA of 256 KiB, so the core's window is 4 chunks. After each
+step it compares the frames on the way, the bytes that the replier holds and what the requester
+can send.
 
 ## network
 
