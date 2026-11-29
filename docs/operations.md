@@ -172,9 +172,9 @@ Rules:
 5. A side whose count is above its limit closes the connection and reports the other side as
    silent.
 6. The count grows only while the side runs. The side reads its clock at least once in each step:
-   a quarter of its ping time, and at most 1 s. Each time, it adds the time since the last reading,
-   but at most one step. So a pause of the side (a suspended machine, a stopped program) adds at
-   most one step.
+   a quarter of its ping time, and at most an eighth of its silence time (2.5 s with the
+   defaults). Each time, it adds the time since the last reading, but at most one step. So a pause
+   of the side (a suspended machine, a stopped program) adds at most one step.
 7. A silent connection ends like any other. Open requests stay open until their deadline and are
    sent again on the next connection (rule 6 of `request`). Kept ids stay kept.
 8. The core holds at most one PING that the transport did not take. A side that cannot queue a

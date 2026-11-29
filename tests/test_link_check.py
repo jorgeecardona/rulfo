@@ -79,6 +79,36 @@ def test_bytes_passed_again_do_not_count_as_heard() -> None:
     pytest.fail("the silent connection was not closed")
 
 
+def test_an_idle_peer_sleeps_for_a_step_and_one_with_a_request_for_a_second() -> None:
+    async def test() -> None:
+        gate = Gate()
+        server = Peer(handlers={"gate": gate})
+        client = Peer()  # a ping time of 10 s and a silence time of 30 s: a step of 2.5 s
+        near, far = memory_pair()
+        tasks = [asyncio.create_task(client.serve(near)), asyncio.create_task(server.serve(far))]
+        await client.wait_connected()
+
+        def wait() -> float:
+            timer = client._timer  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+            assert timer is not None
+            return timer.when() - asyncio.get_running_loop().time()
+
+        await asyncio.sleep(0.05)
+        assert 2 < wait() <= 2.5
+        asking = asyncio.create_task(client.request("gate", timeout=60))
+        await until(lambda: len(gate.started) == 1)
+        assert wait() <= 1
+        gate.open.set()
+        await asking
+        await asyncio.sleep(0.05)
+        assert wait() > 1
+        await client.aclose()
+        await server.aclose()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    run(test)
+
+
 def test_a_long_pause_adds_one_step() -> None:
     link = Link.with_config(CHECKED)
     link.connect()

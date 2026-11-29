@@ -50,9 +50,11 @@ _ID_SIZE = 16
 _PIECE = 64 * 1024
 _MAX_KEY = 0xFFFF
 _LONGEST_TIMEOUT = 10**9  # seconds
-# The loop's timers stop while the machine is suspended and the clock of rulfo does not, so no
-# wait is longer than this.
+# The loop's timers stop while the machine is suspended and the clock of rulfo does not. So a
+# wait for the deadline of a request is no longer than the first of these, and the timer of a
+# Peer with no open request, where nothing is urgent, no longer than the second.
 _LONGEST_WAIT_MS = 1000
+_LONGEST_IDLE_WAIT_MS = 10_000
 
 
 def check_request(key: str, body: bytes, max_length: int) -> None:
@@ -898,7 +900,8 @@ class Peer:
         if due is None or self._closed:
             return
         # At least 1 ms: a timer that fires a little early must not spin.
-        wait = min(max(due - self._clock(), 1), _LONGEST_WAIT_MS)
+        longest = _LONGEST_WAIT_MS if self._pending else _LONGEST_IDLE_WAIT_MS
+        wait = min(max(due - self._clock(), 1), longest)
         self._timer = asyncio.get_running_loop().call_later(wait / 1000, self._on_timer)
 
     def _on_timer(self) -> None:

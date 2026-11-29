@@ -1002,8 +1002,10 @@ static rf_status read_preface(rf_peer *peer, const uint8_t *in, size_t len, uint
 }
 
 static uint64_t step_ms(const rf_peer *peer) {
-    uint64_t s = peer->config.ping_ms / 4;
-    return s < 1 ? 1 : (s > 1000 ? 1000 : s);
+    uint64_t quarter = peer->config.ping_ms / 4;
+    uint64_t eighth = peer->config.silent_ms / 8; /* a pause stays a small part of the limit */
+    uint64_t step = quarter < eighth ? quarter : eighth;
+    return step < 1 ? 1 : step;
 }
 
 static uint64_t limit_ms(const rf_peer *peer) {

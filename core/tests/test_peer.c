@@ -928,6 +928,41 @@ static void test_link_check_pings_before_the_other_clock(void) {
     close_end(&a);
 }
 
+/* Rule 6: a step is a quarter of the ping time, and at most an eighth of the silence time. */
+static void test_link_check_step(void) {
+    static const struct {
+        uint32_t ping, silent;
+        uint64_t step;
+    } cases[] = {{10000, 30000, 2500},   /* the defaults of the Python package */
+                 {120000, 30000, 3750},  /* a long ping time: the silence time limits */
+                 {40000, 600000, 10000}, /* nothing limits it to 1 s */
+                 {3, 30000, 1},
+                 {10000, 7, 1}};
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        rf_config c;
+        rf_config_default(&c);
+        c.ping_ms = cases[i].ping;
+        c.silent_ms = cases[i].silent;
+        end a;
+        open_end(&a, &c);
+        rf_connected(a.peer, 1000);
+        uint8_t out[64];
+        while (rf_output(a.peer, out, sizeof out) > 0) {
+        }
+        uint8_t bytes[RF_PREFACE_SIZE];
+        rf_preface_encode(RF_CAP_DROPS_REPEATS | RF_CAP_LINK_CHECK, bytes);
+        put(&a, bytes, sizeof bytes);
+        uint8_t scratch[QUEUE];
+        rf_event event;
+        CHECK(step(&a, 1000, scratch, &event) == RF_NEED_MORE);
+        /* Without their CLOCK, the handshake limit can come first. */
+        uint64_t due = 1000 + cases[i].step;
+        uint64_t late = 1000 + c.handshake_ms + 1;
+        CHECK(rf_next_time(a.peer) == (due < late ? due : late));
+        close_end(&a);
+    }
+}
+
 /* With ping_ms=0 (default), no link check: no PINGs and rf_next_time stays UINT64_MAX. */
 static void test_link_check_ping_ms_zero(void) {
     rf_config config;
@@ -976,6 +1011,7 @@ int main(void) {
     test_link_check_ping_in_parts();
     test_link_check_late_calls_keep_the_ping_time();
     test_link_check_pings_before_the_other_clock();
+    test_link_check_step();
     test_link_check_ping_ms_zero();
     puts("peer: all tests passed");
     return 0;
