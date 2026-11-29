@@ -1,0 +1,204 @@
+"""Model of a quorum: one task to several parties, done when enough of them completed it.
+
+``rulfo`` has no such call yet: the rules here are the design, checked before the code.
+``Rules()`` is the design. Every other value of a field switches one rule off, and a test shows
+which property then fails.
+
+Each party gets its own request, all with one deadline, so nothing new goes on the wire. What one
+request does on a connection is checked in ``request_reply.py``: here an answer can only be lost.
+The rules are in ``docs/model.md``.
+
+Run: python models/quorum.py
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from typing import Literal
+
+from musil import Action, LivenessResult, Model, Result, check, check_liveness
+
+type Answer = Literal["completed", "busy", "unroutable"]
+type Outcome = Literal["reached", "unreachable", "expired"]
+
+
+@dataclass(frozen=True)
+class Rules:
+    """Which rules are on, the sizes and the faults of a run.
+
+    - ``counts_completed_only``: only ``completed`` counts toward the number needed (rule Q2).
+    - ``waits_for_too_many``: the call gives up only when more parties refused than can be
+      spared (rule Q3). False gives up as soon as all that can be spared did.
+    - ``ends_once``: an answer after the end changes nothing (rule Q5).
+    - ``losses``: how many answers can be lost with their connection.
+    """
+
+    parties: int = 3
+    need: int = 2
+    counts_completed_only: bool = True
+    waits_for_too_many: bool = True
+    ends_once: bool = True
+    losses: int = 1
+
+
+@dataclass(frozen=True)
+class Party:
+    """One party: its copy of the task, what it did, and its answer on the way."""
+
+    waiting: bool = True  # it has not read its request
+    running: bool = False
+    answer: Answer | None = None
+    finished: bool = False  # it completed the task
+    refused: bool = False  # it did nothing and never will
+
+
+@dataclass(frozen=True)
+class World:
+    """The call and the parties."""
+
+    parties: tuple[Party, ...]
+    completed: int = 0  # answers counted toward the number needed
+    refused: int = 0  # answers that say a party did nothing
+    outcome: Outcome | None = None
+    losses: int = 0
+    changed: bool = False  # the outcome was replaced by another one
+
+
+def _put(w: World, i: int, party: Party) -> World:
+    return replace(w, parties=(*w.parties[:i], party, *w.parties[i + 1 :]))
+
+
+def _run(i: int) -> Action[World]:
+    def apply(w: World) -> World:
+        return _put(w, i, replace(w.parties[i], waiting=False, running=True))
+
+    return Action(f"run_{i}", lambda w: w.parties[i].waiting, apply)
+
+
+def _refuse(i: int, answer: Answer) -> Action[World]:
+    def apply(w: World) -> World:
+        party = replace(w.parties[i], waiting=False, answer=answer, refused=True)
+        return _put(w, i, party)
+
+    return Action(f"refuse_{answer}_{i}", lambda w: w.parties[i].waiting, apply)
+
+
+def _finish(i: int) -> Action[World]:
+    def apply(w: World) -> World:
+        party = replace(w.parties[i], running=False, answer="completed", finished=True)
+        return _put(w, i, party)
+
+    return Action(f"finish_{i}", lambda w: w.parties[i].running, apply)
+
+
+def _decide(rules: Rules, w: World) -> Outcome | None:
+    spare = rules.parties - rules.need
+    if w.completed >= rules.need:
+        return "reached"
+    gave_up = w.refused > spare if rules.waits_for_too_many else w.refused >= spare
+    return "unreachable" if gave_up else None
+
+
+def _receive(rules: Rules, i: int) -> Action[World]:
+    def apply(w: World) -> World:
+        answer = w.parties[i].answer
+        w = _put(w, i, replace(w.parties[i], answer=None))
+        if w.outcome is not None and rules.ends_once:
+            return w
+        counts = answer == "completed" or not rules.counts_completed_only
+        w = replace(
+            w,
+            completed=w.completed + counts,
+            refused=w.refused + (answer != "completed"),
+        )
+        outcome = _decide(rules, w) or w.outcome
+        changed = w.changed or (w.outcome is not None and outcome != w.outcome)
+        return replace(w, outcome=outcome, changed=changed)
+
+    return Action(f"receive_{i}", lambda w: w.parties[i].answer is not None, apply, fair="weak")
+
+
+def _lose(rules: Rules, i: int) -> Action[World]:
+    def guard(w: World) -> bool:
+        return w.parties[i].answer is not None and w.losses < rules.losses
+
+    def apply(w: World) -> World:
+        w = _put(w, i, replace(w.parties[i], answer=None))
+        return replace(w, losses=w.losses + 1)
+
+    return Action(f"lose_{i}", guard, apply)
+
+
+def _deadline() -> Action[World]:
+    def apply(w: World) -> World:
+        return replace(w, outcome="expired")
+
+    return Action("deadline", lambda w: w.outcome is None, apply, fair="weak")
+
+
+def _invariants(rules: Rules) -> dict[str, Callable[[World], bool]]:
+    def reached_is_true(w: World) -> bool:
+        """``reached`` means that the number needed completed the task."""
+        return w.outcome != "reached" or sum(p.finished for p in w.parties) >= rules.need
+
+    def unreachable_is_true(w: World) -> bool:
+        """``unreachable`` means that the number needed can never complete it."""
+        able = sum(not p.refused for p in w.parties)
+        return w.outcome != "unreachable" or able < rules.need
+
+    def final(w: World) -> bool:
+        """The outcome of the call never changes."""
+        return not w.changed
+
+    return {
+        "reached-is-true": reached_is_true,
+        "unreachable-is-true": unreachable_is_true,
+        "final": final,
+    }
+
+
+def quorum_model(rules: Rules | None = None) -> Model[World]:
+    """One call to several parties under ``rules``."""
+    rules = rules or Rules()
+    actions = [_deadline()]
+    for i in range(rules.parties):
+        actions += [
+            _run(i),
+            _refuse(i, "busy"),
+            _refuse(i, "unroutable"),
+            _finish(i),
+            _receive(rules, i),
+            _lose(rules, i),
+        ]
+    return Model(
+        init=World(parties=(Party(),) * rules.parties),
+        actions=actions,
+        invariants=_invariants(rules),
+        terminal=lambda w: w.outcome is not None,
+    )
+
+
+def check_safety(rules: Rules | None = None) -> Result[World]:
+    """Check every invariant in every reachable state."""
+    return check(quorum_model(rules))
+
+
+def check_ends(rules: Rules | None = None) -> LivenessResult[World]:
+    """The call ends: the deadline passes at some point."""
+    return check_liveness(
+        quorum_model(rules), goal=lambda w: w.outcome is not None, fair=["deadline"]
+    )
+
+
+def main() -> int:
+    print("=== safety: 2 of 3 ===")
+    print(check_safety())
+
+    print("\n=== the call ends ===")
+    print(check_ends())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

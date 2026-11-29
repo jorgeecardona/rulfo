@@ -4,7 +4,8 @@ This page says what each model proves and what it does not. The models are in `m
 with [musil](https://pypi.org/project/musil/). The rules they check are in
 [Operations](operations.md). The [chunks](#chunks) and [network](#network) models are designs,
 with their rules on this page. The C core does what [chunks](#chunks) describes, the Python
-package does not yet. Nothing does what [network](#network) describes.
+package does not yet. Nothing does what [network](#network) describes. [quorum](#quorum) is a
+design too, with its rules on this page, and nothing does it yet.
 
 ## request
 
@@ -542,4 +543,51 @@ that loses every message nothing arrives.
 - A restart. A holder that restarts counts from 0 again, and a watcher that keeps N1 takes nothing
   until the count passes its own. A design with datagrams needs a number for each start of a holder.
 - A new connection, more than one key or watcher, and a value above one datagram.
+
+## quorum
+
+The model is `models/quorum.py`: one task to several parties, done when enough of them completed
+it. Not built.
+
+### Run it
+
+```bash
+uv run python models/quorum.py
+```
+
+```bash
+uv run pytest -q tests/test_quorum_model.py
+```
+
+### Rules
+
+1. Q1. Each party gets its own request. All have one deadline.
+2. Q2. The call ends `reached` when the number needed answered `completed`.
+3. Q3. The call ends `unreachable` when more parties answered `busy` or `unroutable` than can be
+   spared (the parties less the number needed).
+4. Q4. At the deadline, with neither, the call ends `expired`.
+5. Q5. The outcome does not change. A later answer is dropped.
+
+A program that no longer needs a party sends it a STOP, which the [request model](#request)
+checks.
+
+### What it checks
+
+The model has 3 or 4 parties. Each runs the task or refuses it, and an answer can be lost.
+
+| Property | Statement | Fails without |
+|---|---|---|
+| Reached is true | After `reached` the number needed completed the task. | Q2 |
+| Unreachable is true | After `unreachable` the number needed can never complete it. | Q3 |
+| Final | The outcome never changes. | Q5 |
+| Ends | The call ends, because the deadline passes. | |
+
+The tests also show that `expired` can happen although enough parties completed the task: their
+answers did not arrive.
+
+### What it does not prove
+
+- The STOP, a copy sent again after a reconnect, and two parties under one name.
+- What the program does with the replies of the parties.
+- Any code.
 
