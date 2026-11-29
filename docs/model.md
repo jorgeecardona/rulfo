@@ -564,10 +564,12 @@ uv run pytest -q tests/test_quorum_model.py
 
 1. Q1. Each party gets its own request. All have one deadline.
 2. Q2. The call ends `reached` when the number needed answered `completed`.
-3. Q3. The call ends `unreachable` when more parties answered `busy` or `unroutable` than can be
-   spared (the parties less the number needed).
+3. Q3. The call ends `unreachable` as soon as more parties answered `busy` or `unroutable` than
+   can be spared (the parties less the number needed). A refusing party is not asked again.
 4. Q4. At the deadline, with neither, the call ends `expired`.
 5. Q5. The outcome does not change. A later answer is dropped.
+6. Q6. With the outcome the call says of each party `completed`, `refused` or `unknown`. A party
+   without an answer is `unknown`: it may have done the task.
 
 A program that no longer needs a party sends it a STOP, which the [request model](#request)
 checks.
@@ -580,15 +582,19 @@ The model has 3 or 4 parties. Each runs the task or refuses it, and an answer ca
 |---|---|---|
 | Reached is true | After `reached` the number needed completed the task. | Q2 |
 | Unreachable is true | After `unreachable` the number needed can never complete it. | Q3 |
-| Final | The outcome never changes. | Q5 |
+| Refused did nothing | A party reported as `refused` did nothing of the task. | Q6 |
+| Decided | When every party answered, the call has its outcome. | Q3 |
+| Final | What the program got never changes. | Q5 |
 | Ends | The call ends, because the deadline passes. | |
 
-The tests also show that `expired` can happen although enough parties completed the task: their
-answers did not arrive.
+The tests also show two states that a program must expect. `unreachable` can follow work: one party
+did the task and enough others refused. `expired` can happen although enough parties completed it:
+their answers did not arrive.
 
 ### What it does not prove
 
-- The STOP, a copy sent again after a reconnect, and two parties under one name.
+- The STOP, a copy sent again after a reconnect, and two parties under one name, which a call
+  must refuse.
 - What the program does with the replies of the parties.
 - Any code.
 

@@ -21,6 +21,8 @@ from musil import Action, LivenessResult, Model, Result, check, check_liveness
 
 type Answer = Literal["completed", "busy", "unroutable"]
 type Outcome = Literal["reached", "unreachable", "expired"]
+# What the call knows of one party. "unknown": no answer, so it may have done the task or not.
+type Known = Literal["completed", "refused", "unknown"]
 
 
 @dataclass(frozen=True)
@@ -28,17 +30,21 @@ class Rules:
     """Which rules are on, the sizes and the faults of a run.
 
     - ``counts_completed_only``: only ``completed`` counts toward the number needed (rule Q2).
-    - ``waits_for_too_many``: the call gives up only when more parties refused than can be
-      spared (rule Q3). False gives up as soon as all that can be spared did.
+    - ``gives_up``: when the call gives up (rule Q3). ``"design"``: when more parties refused
+      than can be spared. ``"early"``: as soon as all that can be spared did. ``"late"``: only when
+      one more than that did.
     - ``ends_once``: an answer after the end changes nothing (rule Q5).
+    - ``says_unknown``: a party without an answer is reported as unknown (rule Q6). False reports
+      it as refused.
     - ``losses``: how many answers can be lost with their connection.
     """
 
     parties: int = 3
     need: int = 2
     counts_completed_only: bool = True
-    waits_for_too_many: bool = True
+    gives_up: Literal["design", "early", "late"] = "design"
     ends_once: bool = True
+    says_unknown: bool = True
     losses: int = 1
 
 
@@ -58,11 +64,11 @@ class World:
     """The call and the parties."""
 
     parties: tuple[Party, ...]
-    completed: int = 0  # answers counted toward the number needed
-    refused: int = 0  # answers that say a party did nothing
+    seen: tuple[Answer | None, ...]  # the answer that the call read from each party
     outcome: Outcome | None = None
+    report: tuple[Known, ...] | None = None  # what the call says of each party, with the outcome
+    first: tuple[Outcome, tuple[Known, ...]] | None = None  # as the program got them
     losses: int = 0
-    changed: bool = False  # the outcome was replaced by another one
 
 
 def _put(w: World, i: int, party: Party) -> World:
@@ -92,12 +98,31 @@ def _finish(i: int) -> Action[World]:
     return Action(f"finish_{i}", lambda w: w.parties[i].running, apply)
 
 
-def _decide(rules: Rules, w: World) -> Outcome | None:
-    spare = rules.parties - rules.need
-    if w.completed >= rules.need:
+def _counted(rules: Rules, seen: tuple[Answer | None, ...]) -> tuple[int, int]:
+    """The answers that count toward the number needed, and the refusals."""
+    answers = [answer for answer in seen if answer is not None]
+    refused = sum(answer != "completed" for answer in answers)
+    counted = len(answers) - refused if rules.counts_completed_only else len(answers)
+    return counted, refused
+
+
+def _decide(rules: Rules, seen: tuple[Answer | None, ...]) -> Outcome | None:
+    counted, refused = _counted(rules, seen)
+    if counted >= rules.need:
         return "reached"
-    gave_up = w.refused > spare if rules.waits_for_too_many else w.refused >= spare
-    return "unreachable" if gave_up else None
+    limit = rules.parties - rules.need + {"early": -1, "design": 0, "late": 1}[rules.gives_up]
+    return "unreachable" if refused > limit else None
+
+
+def _known(rules: Rules, answer: Answer | None) -> Known:
+    if answer is None:
+        return "unknown" if rules.says_unknown else "refused"
+    return "completed" if answer == "completed" else "refused"
+
+
+def _end(rules: Rules, w: World, outcome: Outcome) -> World:
+    report = tuple(_known(rules, answer) for answer in w.seen)
+    return replace(w, outcome=outcome, report=report, first=w.first or (outcome, report))
 
 
 def _receive(rules: Rules, i: int) -> Action[World]:
@@ -106,15 +131,9 @@ def _receive(rules: Rules, i: int) -> Action[World]:
         w = _put(w, i, replace(w.parties[i], answer=None))
         if w.outcome is not None and rules.ends_once:
             return w
-        counts = answer == "completed" or not rules.counts_completed_only
-        w = replace(
-            w,
-            completed=w.completed + counts,
-            refused=w.refused + (answer != "completed"),
-        )
-        outcome = _decide(rules, w) or w.outcome
-        changed = w.changed or (w.outcome is not None and outcome != w.outcome)
-        return replace(w, outcome=outcome, changed=changed)
+        w = replace(w, seen=(*w.seen[:i], answer, *w.seen[i + 1 :]))
+        outcome = _decide(rules, w.seen) or w.outcome
+        return w if outcome is None else _end(rules, w, outcome)
 
     return Action(f"receive_{i}", lambda w: w.parties[i].answer is not None, apply, fair="weak")
 
@@ -130,9 +149,9 @@ def _lose(rules: Rules, i: int) -> Action[World]:
     return Action(f"lose_{i}", guard, apply)
 
 
-def _deadline() -> Action[World]:
+def _deadline(rules: Rules) -> Action[World]:
     def apply(w: World) -> World:
-        return replace(w, outcome="expired")
+        return _end(rules, w, "expired")
 
     return Action("deadline", lambda w: w.outcome is None, apply, fair="weak")
 
@@ -147,13 +166,24 @@ def _invariants(rules: Rules) -> dict[str, Callable[[World], bool]]:
         able = sum(not p.refused for p in w.parties)
         return w.outcome != "unreachable" or able < rules.need
 
+    def refused_did_nothing(w: World) -> bool:
+        """A party that the call reports as refused did nothing of the task and never will."""
+        report = w.report or ()
+        return all(w.parties[i].refused for i, known in enumerate(report) if known == "refused")
+
+    def decided(w: World) -> bool:
+        """When every party answered, the call has its outcome: it does not wait for more."""
+        return w.outcome is not None or any(answer is None for answer in w.seen)
+
     def final(w: World) -> bool:
-        """The outcome of the call never changes."""
-        return not w.changed
+        """What the program got never changes."""
+        return w.first is None or w.first == (w.outcome, w.report)
 
     return {
         "reached-is-true": reached_is_true,
         "unreachable-is-true": unreachable_is_true,
+        "refused-did-nothing": refused_did_nothing,
+        "decided": decided,
         "final": final,
     }
 
@@ -161,7 +191,7 @@ def _invariants(rules: Rules) -> dict[str, Callable[[World], bool]]:
 def quorum_model(rules: Rules | None = None) -> Model[World]:
     """One call to several parties under ``rules``."""
     rules = rules or Rules()
-    actions = [_deadline()]
+    actions = [_deadline(rules)]
     for i in range(rules.parties):
         actions += [
             _run(i),
@@ -172,7 +202,7 @@ def quorum_model(rules: Rules | None = None) -> Model[World]:
             _lose(rules, i),
         ]
     return Model(
-        init=World(parties=(Party(),) * rules.parties),
+        init=World(parties=(Party(),) * rules.parties, seen=(None,) * rules.parties),
         actions=actions,
         invariants=_invariants(rules),
         terminal=lambda w: w.outcome is not None,

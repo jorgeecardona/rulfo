@@ -28,6 +28,9 @@ REACHED: dict[str, Callable[[World], bool]] = {
     "reached-while-one-runs": lambda w: (
         w.outcome == "reached" and any(p.running for p in w.parties)
     ),
+    "unreachable-after-work": lambda w: (
+        w.outcome == "unreachable" and any(p.finished for p in w.parties)
+    ),
     "expired-although-enough-finished": lambda w: (
         w.outcome == "expired" and sum(p.finished for p in w.parties) >= 2
     ),
@@ -43,10 +46,12 @@ def test_the_design_reaches(name: str) -> None:
     ("rules", "invariant"),
     [
         (Rules(counts_completed_only=False), "reached-is-true"),
-        (Rules(waits_for_too_many=False), "unreachable-is-true"),
+        (Rules(gives_up="early"), "unreachable-is-true"),
+        (Rules(gives_up="late"), "decided"),
+        (Rules(says_unknown=False), "refused-did-nothing"),
         (Rules(ends_once=False), "final"),
     ],
-    ids=["counts-refusals", "gives-up-early", "late-answers"],
+    ids=["counts-refusals", "gives-up-early", "gives-up-late", "guesses", "late-answers"],
 )
 def test_without_a_rule_its_property_fails(rules: Rules, invariant: str) -> None:
     model = quorum_model(rules)
