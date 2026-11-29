@@ -5,7 +5,8 @@ with [musil](https://pypi.org/project/musil/). The rules they check are in
 [Operations](operations.md). The [chunks](#chunks) and [network](#network) models are designs,
 with their rules on this page. The C core does what [chunks](#chunks) describes, the Python
 package does not yet. Nothing does what [network](#network) describes. [quorum](#quorum) is a
-design too, with its rules on this page, and nothing does it yet.
+design too, with its rules on this page, and nothing does it yet. So is
+[stream body](#stream-body).
 
 ## request
 
@@ -591,3 +592,48 @@ answers did not arrive.
 - What the program does with the replies of the parties.
 - Any code.
 
+## stream body
+
+The model is `models/stream_body.py`: a body that is still being produced, such as live audio,
+sent piece by piece. Not built.
+
+### Run it
+
+```bash
+uv run python models/stream_body.py
+```
+
+```bash
+uv run pytest -q tests/test_stream_body_model.py
+```
+
+### Rules
+
+1. S1. The offer says that the length is not known, and which piece is the first that the sender
+   still has.
+2. S2. The receiver gives each piece to its program as it arrives. The body is complete when the
+   piece marked as last arrived. The last piece can be empty.
+3. S3. The receiver answers the offer, and each piece, with the number of pieces it has taken.
+4. S4. The sender keeps a piece until the receiver answered that it took it.
+5. S5. The sender sends nothing on a new connection before it read that number. It goes on there.
+6. S6. A receiver that lacks a piece that the sender dropped refuses the body, which fails.
+7. S7. The program waits to produce while the sender keeps a window of pieces.
+
+### What it checks
+
+The model has a body of 1 to 4 pieces, up to 3 cuts and one restart of the receiver.
+
+| Property | Statement | Fails without |
+|---|---|---|
+| No hole | Each piece that arrives is the next one for the receiver's program. | S5, S6 |
+| Whole is whole | A body taken for complete has every piece. | S2 |
+| Fails only after a restart | Without a restart of the receiver, no body fails. | S4 |
+| Arrives | The whole body arrives, without a restart and when cuts stop. | |
+
+### What it does not prove
+
+- Replies while the body is on the way, the deadline, a refusal and a STOP. The
+  [chunks](#chunks) model has the last three for a body of known length.
+- How long the pieces take. A producer that cannot wait, such as a microphone, loses audio or
+  needs memory when the window is full.
+- Two receivers of one body, bytes and any code.

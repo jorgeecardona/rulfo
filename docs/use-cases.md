@@ -69,7 +69,8 @@ Today: send recorded audio in one request, and read the text as replies.
 
 Planned:
 
-- A body that is still being produced, sent piece by piece, with replies while it is sent.
+- A body that is still being produced, sent piece by piece ([model](model.md#stream-body)), with
+  replies while it is sent.
 - A way to use the C core from C and C++ programs without Python.
 
 ## Live calls, video and music
