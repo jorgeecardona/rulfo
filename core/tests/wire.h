@@ -7,7 +7,9 @@
 
 #include <string.h>
 
+#ifndef QUEUE
 #define QUEUE 8192
+#endif
 
 /* A peer, the memory it lives in, and the bytes on their way to it. */
 typedef struct {

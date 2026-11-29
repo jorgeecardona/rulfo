@@ -37,17 +37,21 @@ extern "C" {
 #define RF_VALUE_NONE 0x01u    /* the key has no value */
 #define RF_VALUE_REFUSED 0x02u /* the watch is over */
 
-/* Chunks (docs/wire-format.md). The codec reads and writes these frames. rf_peer does not send
- * them yet, announces no capability bit for them and takes each of them as a protocol error. */
+/* Chunks: see "Large bodies in chunks" below. A peer announces the capability bit only with
+ * max_bodies above 0, which is not the default. */
 #define RF_CAP_CHUNKS 0x0010u
 #define RF_REQUEST_CHUNKED 0x02u /* the body is an offer: the whole body follows in DATA */
 #define RF_REPLY_CHUNKED 0x02u   /* the same for a reply */
 #define RF_END_TOO_LARGE 0x04u   /* refused: the offered body is above the limit */
 #define RF_BODY_REPLY 0x01u      /* DATA and ACK: of a reply body, not of the request body */
 /* The body of an offer: the total length and the tag of the body, 8 bytes each. */
-#define RF_OFFER_SIZE 16u
+#define RF_OFFER_SIZE 16
 /* The longest body of one DATA. */
 #define RF_CHUNK_MAX (256u * 1024u)
+/* How many bytes of a body can be sent beyond the last ACK. */
+#define RF_WINDOW (1024u * 1024u)
+/* RF_EV_BODY_DATA: these are the last bytes of the body. */
+#define RF_BODY_LAST 0x01u
 
 typedef enum {
     RF_OK = 0,
@@ -77,7 +81,9 @@ typedef enum {
     RF_DROPPED,        /* not an error: send nothing. A refusal that is not sent, or a frame of a
                           request that the other side stopped */
     RF_ERR_SILENT,     /* the other side sent nothing for longer than the limit */
-    RF_ERR_WATCH       /* a WATCH with an id that is watched on this connection */
+    RF_ERR_WATCH,      /* a WATCH with an id that is watched on this connection */
+    RF_ERR_CHUNK,      /* a DATA or an ACK that does not fit the body and its ACKs */
+    RF_BODY_WAIT       /* not an error: no chunk can be sent before another ACK */
 } rf_status;
 
 typedef enum {
@@ -244,6 +250,11 @@ typedef struct {
     /* Watches this side keeps for the other party, on one connection. 64 by default. 0: the
      * preface has no RF_CAP_VALUES, and a WATCH or an UNWATCH is a protocol error. */
     uint32_t max_watched;
+    /* Bodies in chunks that this side can receive at a time. 0, the default: no chunks, the
+     * preface has no RF_CAP_CHUNKS, and every frame of chunks is a protocol error. Above 0 this
+     * side also sends them. A slot is at most 96 bytes, and calls take time in proportion to
+     * the number. */
+    uint32_t max_bodies;
 } rf_config;
 
 typedef enum {
@@ -277,7 +288,22 @@ typedef enum {
     /* The requester of `id` stopped waiting: cancel the handler, then call rf_end. From now on
      * rf_reply and rf_end return RF_DROPPED for `id` and nothing of it is sent (rule 18). The id
      * stays kept. Given once, and only for a request that was taken and has no end. */
-    RF_EV_STOP
+    RF_EV_STOP,
+    /* Replier: a request whose body comes in chunks: `id`, `key`, `deadline`, `flags`, `total`
+     * bytes of body, of which the caller has `number` already. With `number` 0 start the body
+     * anew and drop what an earlier event of `id` gave. Given again on each connection that
+     * offers it, until the body is complete. Refuse it with rf_refuse, or wait for its bytes. */
+    RF_EV_BODY_START,
+    /* Replier: bytes of that body: `id`, `body`, which starts at `number` of `total`. With
+     * RF_BODY_LAST in `flags` the body is complete: from then on the id is a taken request like
+     * one of RF_EV_REQUEST, and needs rf_end or rf_refuse. Call rf_body_taken for the bytes. */
+    RF_EV_BODY_DATA,
+    /* Requester: the other side has taken `number` of the `total` bytes of the open request
+     * `id`. Call rf_body_next until it returns RF_BODY_WAIT. */
+    RF_EV_BODY_ACK,
+    /* Replier: the body of `id` is over before it was complete: its deadline passed, or its
+     * requester stopped. Drop its bytes. Call nothing for the id. */
+    RF_EV_BODY_DROPPED
 } rf_event_kind;
 
 typedef enum {
@@ -291,7 +317,9 @@ typedef enum {
  * `in` of rf_input and are valid until the caller changes those bytes. */
 typedef struct {
     uint8_t kind;    /* an rf_event_kind */
-    /* REPLY: RF_REPLY_ERROR or 0. REQUEST: RF_REQUEST_REPEAT or 0. VALUE: RF_VALUE_NONE or 0 */
+    /* REPLY: RF_REPLY_ERROR or 0. REQUEST and BODY_START: RF_REQUEST_REPEAT or 0. VALUE:
+     * RF_VALUE_NONE or 0. BODY_DATA: RF_BODY_LAST or 0. OUTCOME: RF_END_TOO_LARGE when the
+     * other side refused the body as too large (the outcome is then RF_BUSY), or 0 */
     uint8_t flags;
     uint8_t outcome; /* an rf_outcome */
     uint8_t ended;   /* REPEAT: not 0 when the end was sent */
@@ -301,6 +329,7 @@ typedef struct {
     uint64_t deadline; /* on the caller's clock */
     rf_bytes key;
     rf_bytes body;
+    uint64_t total; /* BODY_START, BODY_DATA and BODY_ACK: the length of the whole body */
 } rf_event;
 
 /* The default settings: 16 MiB, 1024 bytes, 5 s, 60 s, 64 requests, 4096 ids, 1 hour, no link
@@ -334,16 +363,16 @@ rf_status rf_peer_init(void *memory, size_t len, const rf_config *config, rf_pee
  *     of a dropped peer can end through another one.
  */
 
-/* The bytes of memory a store with config->max_ids ids needs. Only max_ids, keep_ms and
- * handshake_ms are read. 0 when one is out of range. */
+/* The bytes of memory a store with config->max_ids ids and config->max_bodies bodies needs.
+ * Only those two, keep_ms and handshake_ms are read. 0 when one is out of range. */
 size_t rf_ids_size(const rf_config *config);
 
 /* Makes an empty store in `memory`, as rf_peer_init makes a peer. */
 rf_status rf_ids_init(void *memory, size_t len, const rf_config *config, rf_ids **ids);
 
-/* rf_peer_init for a peer that keeps its ids in `ids`. config->max_ids must be 0, and
- * config->keep_ms the one of the store: RF_ERR_CONFIG otherwise. RF_ERR_MEMORY also for no
- * store. */
+/* rf_peer_init for a peer that keeps its ids in `ids`. config->max_ids and config->max_bodies
+ * must be 0 (the store has both), and config->keep_ms the one of the store: RF_ERR_CONFIG
+ * otherwise. RF_ERR_MEMORY also for no store. */
 rf_status rf_peer_init_shared(void *memory, size_t len, const rf_config *config, rf_ids *ids,
                               rf_peer **peer);
 
@@ -423,7 +452,8 @@ rf_status rf_reply(rf_peer *peer, rf_id id, size_t body_len, uint8_t flags,
 rf_status rf_end(rf_peer *peer, rf_id id, uint8_t header[RF_HEADER_SIZE]);
 
 /* Refuses a request instead of running it, with RF_END_BUSY or RF_END_NO_HANDLER, before any
- * reply. The core forgets the id.
+ * reply, and with RF_END_TOO_LARGE for a body in chunks that is not complete. The core forgets
+ * the id, and the bytes of its body that come later are dropped.
  * RF_OK: send the header.
  * RF_DROPPED: send nothing. The copy was marked as sent again, or the connection that brought
  * it has ended (rule 11). Also after RF_EV_STOP: then the core does not forget the id. It ends
@@ -442,6 +472,58 @@ rf_status rf_refuse(rf_peer *peer, rf_id id, uint8_t end_flag, uint8_t header[RF
 rf_status rf_reply_again(rf_peer *peer, rf_id id, uint64_t number, size_t body_len,
                          uint8_t flags, uint8_t header[RF_HEADER_SIZE]);
 rf_status rf_end_again(rf_peer *peer, rf_id id, uint8_t header[RF_HEADER_SIZE]);
+
+/* ---- Large bodies in chunks -------------------------------------------------------------
+ *
+ * With max_bodies above 0 on both sides, a requester can send a body of any length in DATA
+ * frames of at most RF_CHUNK_MAX bytes, so other frames go between them, and the transfer goes
+ * on after a reconnect (docs/model.md, chunks). Replies are not sent in chunks yet: a REPLY with
+ * RF_REPLY_CHUNKED, and a DATA or an ACK of a reply, are protocol errors.
+ *
+ * The requester:
+ *   1. rf_request_chunked offers the body. It is a request like any other: its outcome comes as
+ *      RF_EV_OUTCOME, and rf_stop and rf_abandon work on it.
+ *   2. At RF_EV_BODY_ACK, call rf_body_next until it returns RF_BODY_WAIT. Send each header and
+ *      the bytes it names. Keep the whole body until the outcome: a replier that restarted asks
+ *      for it from the first byte.
+ *   3. At RF_EV_RESEND, call rf_request_chunked again with the same total and tag.
+ *
+ * The replier:
+ *   1. RF_EV_BODY_START: get room for `total` bytes, or refuse.
+ *   2. RF_EV_BODY_DATA: copy the bytes. When they are stored, call rf_body_taken. The requester
+ *      sends at most RF_WINDOW bytes beyond what was taken.
+ *   3. After rf_body_taken, call rf_output: the core writes the ACK there.
+ *   4. After RF_BODY_LAST, answer as for RF_EV_REQUEST. The key is the one of
+ *      RF_EV_BODY_START.
+ */
+
+/* rf_request for a body of `total` bytes, above 0, that goes in chunks. `tag` names the body:
+ * use another one for another body under the same id, as after a restart of this process.
+ *
+ * RF_OK: send `header`, then the key, then the RF_OFFER_SIZE bytes of `offer`.
+ * RF_ERR_STATE: also when the other side takes no chunks (check rf_capabilities for
+ * RF_CAP_CHUNKS and this side's max_bodies), or `id` is open with another total or tag, or
+ * with an inline body. RF_ERR_BODY: `total` is 0. Otherwise as rf_request. */
+rf_status rf_request_chunked(rf_peer *peer, rf_id id, rf_bytes key, uint64_t total, uint64_t tag,
+                             uint64_t deadline, int repeat, uint64_t now,
+                             uint8_t header[RF_HEADER_SIZE], uint8_t offer[RF_OFFER_SIZE]);
+
+/* Writes the header of the next DATA of the open request `id`. The caller sends it, then the
+ * `len` bytes of the body that start at `offset`. `len` is at most `cap`, RF_CHUNK_MAX and
+ * max_length.
+ *
+ * RF_BODY_WAIT: nothing can be sent now. All bytes were sent, or RF_WINDOW bytes are not yet
+ * acknowledged, or no RF_EV_BODY_ACK came on this connection.
+ * RF_ERR_NOT_READY, RF_ERR_UNKNOWN_ID, RF_ERR_STATE for a request with an inline body,
+ * RF_ERR_EXPIRED, RF_ERR_SPACE for a `cap` of 0, RF_WOULD_BLOCK. */
+rf_status rf_body_next(rf_peer *peer, rf_id id, size_t cap, uint64_t now, uint64_t *offset,
+                       size_t *len, uint8_t header[RF_HEADER_SIZE]);
+
+/* The replier has stored the first `upto` bytes of the body of `id`. The ACK is written by
+ * rf_output of the peer that gave the newest RF_EV_BODY_START or RF_EV_BODY_DATA of the id.
+ * RF_OK. RF_ERR_UNKNOWN_ID: no body of `id` is held: it was acknowledged in full, or is over.
+ * RF_ERR_STATE: `upto` is below an earlier call, or above the bytes given. */
+rf_status rf_body_taken(rf_peer *peer, rf_id id, uint64_t upto);
 
 /* ---- latest: the watcher side -------------------------------------------------------------
  *

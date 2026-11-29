@@ -7,10 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.40] - 2026-11-29
+## [0.1.41] - 2026-11-29
 
 ### Added
 
+- The C core receives and sends large request bodies in chunks, which go on after a reconnect:
+  `rf_request_chunked`, `rf_body_next`, `rf_body_taken` and the `max_bodies` setting. The
+  setting is 0 by default and the Python package does not use it yet, so nothing changes for a
+  Python program. Replies are not sent in chunks yet.
 - The C codec reads and writes the frames of large bodies sent in chunks (`RF_DATA`, `RF_ACK` and
   their flags). Nothing sends them yet: a peer that gets one closes the connection, as before.
 

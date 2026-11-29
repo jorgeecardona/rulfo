@@ -38,6 +38,9 @@ add_test(NAME holder COMMAND test_holder)
 add_executable(test_stop tests/test_stop.c)
 target_link_libraries(test_stop PRIVATE rulfo)
 add_test(NAME stop COMMAND test_stop)
+add_executable(test_chunks tests/test_chunks.c)
+target_link_libraries(test_chunks PRIVATE rulfo)
+add_test(NAME chunks COMMAND test_chunks)
 
 if(RULFO_FUZZ)
   # Coverage counters in the library, the fuzzer's main in the target.

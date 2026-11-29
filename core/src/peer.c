@@ -25,6 +25,12 @@ typedef struct {
     bool used;
     bool marked;   /* the last copy was marked as sent again */
     bool stopping; /* not open any more: its STOP waits for a connection (rule 17) */
+    /* A body that goes in chunks. */
+    uint64_t total; /* its length, or 0: the body went with the request */
+    uint64_t tag;
+    uint64_t next;        /* the offset of the next DATA */
+    uint64_t acked;       /* the number of the newest ACK */
+    uint64_t answered_on; /* the connection whose first ACK was read: `next` is for it */
 } request;
 
 /* A request this side took as the replier and still remembers. */
@@ -38,7 +44,24 @@ typedef struct {
     bool ended;
     bool marked;  /* that copy was marked as sent again */
     bool stopped; /* a STOP was read: nothing more is sent for this id (rule 18) */
+    bool arriving; /* its body comes in chunks and is not complete: it has a `body` slot */
 } taken;
+
+/* A body that comes in chunks, kept next to its id until the ACK of its last byte is written.
+ * It outlives a connection. */
+typedef struct {
+    rf_id id;
+    uint64_t total;
+    uint64_t tag;
+    uint64_t have;        /* bytes given to the caller, from the first one */
+    uint64_t taken;       /* bytes the caller stored: what an ACK says */
+    uint64_t told;        /* the number of the newest ACK written */
+    uint64_t on;          /* the connection that brought the newest offer */
+    uint64_t answered_on; /* the connection that an ACK was written for */
+    uint64_t deadline;    /* of the id */
+    bool used;
+    bool owes; /* an ACK is due on `on` */
+} body;
 
 /* The ids kept as the replier, of one peer or of several. A slot is free, or in `table`. */
 struct rf_ids {
@@ -51,6 +74,8 @@ struct rf_ids {
     uint32_t mask;
     uint32_t free;  /* the first free slot plus 1, or 0 */
     uint32_t timed; /* entries of `times` */
+    body *bodies;   /* `body_capacity` of them */
+    uint32_t body_capacity;
 };
 
 /* A watch this side opened. It outlives a connection. */
@@ -158,13 +183,15 @@ size_t rf_peer_size(const rf_config *config) {
     size += (uint64_t)config->max_ids * sizeof(taken);
     size += (uint64_t)config->max_watches * sizeof(watch);
     size += (uint64_t)config->max_watched * sizeof(watched);
+    size += (uint64_t)config->max_bodies * sizeof(body);
     size += (table_entries(config->max_ids) + config->max_ids) * sizeof(uint32_t);
     size += config->max_out;
     return fits(size);
 }
 
-/* Empties a store whose three arrays are in place. */
-static void empty_ids(rf_ids *ids, const rf_config *config, taken *slots, uint32_t *table) {
+/* Empties a store whose four arrays are in place. */
+static void empty_ids(rf_ids *ids, const rf_config *config, taken *slots, body *bodies,
+                      uint32_t *table) {
     uint32_t entries = (uint32_t)table_entries(config->max_ids);
     *ids = (rf_ids){.keep_ms = config->keep_ms,
                     .slots = slots,
@@ -172,7 +199,12 @@ static void empty_ids(rf_ids *ids, const rf_config *config, taken *slots, uint32
                     .times = table + entries,
                     .capacity = config->max_ids,
                     .mask = entries > 0 ? entries - 1 : 0,
-                    .free = config->max_ids > 0 ? 1 : 0};
+                    .free = config->max_ids > 0 ? 1 : 0,
+                    .bodies = bodies,
+                    .body_capacity = config->max_bodies};
+    for (uint32_t i = 0; i < config->max_bodies; i++) {
+        bodies[i] = (body){.used = false};
+    }
     for (uint32_t i = 0; i < config->max_ids; i++) {
         slots[i] = (taken){.next_free = i + 1 < config->max_ids ? i + 2 : 0};
     }
@@ -188,6 +220,7 @@ size_t rf_ids_size(const rf_config *config) {
     }
     uint64_t size = sizeof(rf_ids);
     size += (uint64_t)config->max_ids * sizeof(taken);
+    size += (uint64_t)config->max_bodies * sizeof(body);
     size += (table_entries(config->max_ids) + config->max_ids) * sizeof(uint32_t);
     return fits(size);
 }
@@ -206,7 +239,8 @@ rf_status rf_ids_init(void *memory, size_t len, const rf_config *config, rf_ids 
     }
     rf_ids *made = memory;
     taken *slots = (taken *)(void *)(made + 1);
-    empty_ids(made, config, slots, (uint32_t *)(void *)(slots + config->max_ids));
+    body *bodies = (body *)(void *)(slots + config->max_ids);
+    empty_ids(made, config, slots, bodies, (uint32_t *)(void *)(bodies + config->max_bodies));
     *ids = made;
     return RF_OK;
 }
@@ -227,7 +261,8 @@ rf_status rf_peer_init(void *memory, size_t len, const rf_config *config, rf_pee
         made->requests[i] = (request){.used = false};
     }
     taken *slots = (taken *)(void *)(made->requests + config->max_requests);
-    made->watches = (watch *)(void *)(slots + config->max_ids);
+    body *bodies = (body *)(void *)(slots + config->max_ids);
+    made->watches = (watch *)(void *)(bodies + config->max_bodies);
     for (uint32_t i = 0; i < config->max_watches; i++) {
         made->watches[i] = (watch){.used = false};
     }
@@ -236,7 +271,7 @@ rf_status rf_peer_init(void *memory, size_t len, const rf_config *config, rf_pee
         made->held[i] = (watched){.used = false};
     }
     uint32_t *table = (uint32_t *)(void *)(made->held + config->max_watched);
-    empty_ids(&made->own, config, slots, table);
+    empty_ids(&made->own, config, slots, bodies, table);
     made->ids = &made->own;
     made->out = (uint8_t *)(table + table_entries(config->max_ids) + config->max_ids);
     *peer = made;
@@ -248,7 +283,7 @@ rf_status rf_peer_init_shared(void *memory, size_t len, const rf_config *config,
     if (ids == NULL) {
         return RF_ERR_MEMORY;
     }
-    if (config->max_ids != 0 || config->keep_ms != ids->keep_ms) {
+    if (config->max_ids != 0 || config->max_bodies != 0 || config->keep_ms != ids->keep_ms) {
         return RF_ERR_CONFIG;
     }
     rf_status status = rf_peer_init(memory, len, config, peer);
@@ -290,6 +325,9 @@ void rf_connected(rf_peer *peer, uint64_t now) {
     if (peer->config.max_watched > 0) {
         caps |= RF_CAP_VALUES;
     }
+    if (peer->ids->body_capacity > 0) {
+        caps |= RF_CAP_CHUNKS;
+    }
     rf_preface_encode(caps, peer->out);
     peer->out_len = RF_PREFACE_SIZE;
 }
@@ -308,7 +346,36 @@ static bool queue(rf_peer *peer, const rf_header *header) {
     return true;
 }
 
+/* Queues the ACKs that are due on this connection. Without room, a later call goes on. */
+static void queue_acks(rf_peer *peer) {
+    if (peer->link != LINK_READY) {
+        return;
+    }
+    for (uint32_t i = 0; i < peer->ids->body_capacity; i++) {
+        body *b = &peer->ids->bodies[i];
+        if (!b->used || !b->owes || b->on != peer->connection) {
+            continue;
+        }
+        /* The first ACK of a connection says where to go on: it waits until the caller stored
+         * every byte it was given. */
+        if (b->answered_on != peer->connection && b->taken != b->have) {
+            continue;
+        }
+        rf_header frame = {.kind = RF_ACK, .id = b->id, .argument = b->taken};
+        if (!queue(peer, &frame)) {
+            return;
+        }
+        b->told = b->taken;
+        b->answered_on = peer->connection;
+        b->owes = false;
+        if (b->taken == b->total) {
+            b->used = false; /* a later offer of the id gets its ACK from the id */
+        }
+    }
+}
+
 size_t rf_output(rf_peer *peer, uint8_t *out, size_t cap) {
+    queue_acks(peer);
     size_t n = peer->out_len < cap ? peer->out_len : cap;
     if (n > 0) {
         memcpy(out, peer->out, n);
@@ -366,8 +433,29 @@ static bool drops_repeats(const rf_peer *peer) {
     return (peer->capabilities & RF_CAP_DROPS_REPEATS) != 0;
 }
 
-rf_status rf_request(rf_peer *peer, rf_id id, rf_bytes key, size_t body_len, uint64_t deadline,
-                     int repeat, uint64_t now, uint8_t header[RF_HEADER_SIZE]) {
+static void store_u64(uint8_t *out, uint64_t value) {
+    for (size_t i = 0; i < 8; i++) {
+        out[i] = (uint8_t)(value >> (8 * i));
+    }
+}
+
+static uint64_t load_u64(const uint8_t *in) {
+    uint64_t value = 0;
+    for (size_t i = 8; i > 0; i--) {
+        value = (value << 8) | in[i - 1];
+    }
+    return value;
+}
+
+/* Whether frames of chunks go both ways on this connection. */
+static bool takes_chunks(const rf_peer *peer) {
+    return peer->ids->body_capacity > 0 && (peer->capabilities & RF_CAP_CHUNKS) != 0;
+}
+
+/* rf_request and rf_request_chunked: `total` is 0 for a body that goes with the request. */
+static rf_status send_request(rf_peer *peer, rf_id id, rf_bytes key, size_t body_len,
+                              uint64_t total, uint64_t tag, uint64_t deadline, int repeat,
+                              uint64_t now, uint8_t header[RF_HEADER_SIZE]) {
     if (peer->link != LINK_READY) {
         return RF_ERR_NOT_READY;
     }
@@ -379,7 +467,11 @@ rf_status rf_request(rf_peer *peer, rf_id id, rf_bytes key, size_t body_len, uin
     }
     request *open = find_request(peer, &id);
     if (open != NULL && (open->stopping || open->sent_on == peer->connection ||
-                         open->deadline != deadline || repeat == 0)) {
+                         open->deadline != deadline || repeat == 0 || open->total != total ||
+                         open->tag != tag)) {
+        return RF_ERR_STATE;
+    }
+    if (total != 0 && !takes_chunks(peer)) {
         return RF_ERR_STATE;
     }
     if (repeat != 0 && !drops_repeats(peer)) {
@@ -392,8 +484,12 @@ rf_status rf_request(rf_peer *peer, rf_id id, rf_bytes key, size_t body_len, uin
     if (rf_key_check(key) != RF_OK) {
         return RF_ERR_KEY;
     }
+    uint8_t flags = repeat != 0 ? RF_REQUEST_REPEAT : 0;
+    if (total != 0) {
+        flags |= RF_REQUEST_CHUNKED;
+    }
     rf_header frame = {.kind = RF_REQUEST,
-                       .flags = repeat != 0 ? RF_REQUEST_REPEAT : 0,
+                       .flags = flags,
                        .id = id,
                        .argument = deadline,
                        .key_len = key.len,
@@ -403,10 +499,73 @@ rf_status rf_request(rf_peer *peer, rf_id id, rf_bytes key, size_t body_len, uin
         return status;
     }
     if (open == NULL) {
-        *slot = (request){.id = id, .deadline = deadline, .used = true};
+        *slot = (request){
+            .id = id, .deadline = deadline, .used = true, .total = total, .tag = tag};
     }
     slot->sent_on = peer->connection;
     slot->marked = repeat != 0;
+    return RF_OK;
+}
+
+rf_status rf_request(rf_peer *peer, rf_id id, rf_bytes key, size_t body_len, uint64_t deadline,
+                     int repeat, uint64_t now, uint8_t header[RF_HEADER_SIZE]) {
+    return send_request(peer, id, key, body_len, 0, 0, deadline, repeat, now, header);
+}
+
+rf_status rf_request_chunked(rf_peer *peer, rf_id id, rf_bytes key, uint64_t total, uint64_t tag,
+                             uint64_t deadline, int repeat, uint64_t now,
+                             uint8_t header[RF_HEADER_SIZE], uint8_t offer[RF_OFFER_SIZE]) {
+    if (total == 0) {
+        return RF_ERR_BODY;
+    }
+    rf_status status = send_request(peer, id, key, RF_OFFER_SIZE, total, tag, deadline, repeat,
+                                    now, header);
+    if (status == RF_OK) {
+        store_u64(offer, total);
+        store_u64(offer + 8, tag);
+    }
+    return status;
+}
+
+rf_status rf_body_next(rf_peer *peer, rf_id id, size_t cap, uint64_t now, uint64_t *offset,
+                       size_t *len, uint8_t header[RF_HEADER_SIZE]) {
+    if (peer->link != LINK_READY) {
+        return RF_ERR_NOT_READY;
+    }
+    request *r = find_open(peer, &id);
+    if (r == NULL) {
+        return RF_ERR_UNKNOWN_ID;
+    }
+    if (r->total == 0) {
+        return RF_ERR_STATE;
+    }
+    if (now >= r->deadline) {
+        return RF_ERR_EXPIRED;
+    }
+    if (cap == 0) {
+        return RF_ERR_SPACE;
+    }
+    if (r->answered_on != peer->connection || r->next >= r->total ||
+        r->next - r->acked >= RF_WINDOW) {
+        return RF_BODY_WAIT;
+    }
+    if (peer->out_len > 0) {
+        return RF_WOULD_BLOCK;
+    }
+    uint64_t most = RF_WINDOW - (r->next - r->acked);
+    most = most < r->total - r->next ? most : r->total - r->next;
+    size_t n = cap < RF_CHUNK_MAX ? cap : RF_CHUNK_MAX;
+    n = n < peer->config.max_length ? n : peer->config.max_length;
+    n = n < most ? n : (size_t)most;
+    rf_header frame = {.kind = RF_DATA, .id = id, .argument = r->next, .body_len = n};
+    /* A max_length of 0 leaves no room: the codec refuses the empty DATA. */
+    rf_status status = rf_header_encode(&frame, peer->config.max_length, header);
+    if (status != RF_OK) {
+        return status;
+    }
+    *offset = r->next;
+    *len = n;
+    r->next += n;
     return RF_OK;
 }
 
@@ -489,6 +648,9 @@ static rf_status read_end(rf_peer *peer, const rf_header *header, uint64_t now, 
     if (r == NULL || now >= r->deadline) {
         return RF_OK;
     }
+    if (header->flags == RF_END_TOO_LARGE && r->total == 0) {
+        return RF_OK; /* it answers no body that this side offered */
+    }
     if (header->flags == 0) {
         /* An end counts only when every reply it counts arrived (rule 5). */
         if (header->argument == r->replies) {
@@ -496,7 +658,10 @@ static rf_status read_end(rf_peer *peer, const rf_header *header, uint64_t now, 
         }
     } else if (r->sent_on == peer->connection && !r->marked) {
         /* A refusal answers only a copy of this connection that is not marked (rule 11). */
-        finish(r, header->flags == RF_END_BUSY ? RF_BUSY : RF_UNROUTABLE, event);
+        finish(r, header->flags == RF_END_NO_HANDLER ? RF_UNROUTABLE : RF_BUSY, event);
+        if (header->flags == RF_END_TOO_LARGE) {
+            event->flags = RF_END_TOO_LARGE;
+        }
     }
     return RF_OK;
 }
@@ -539,8 +704,35 @@ static void keep_id(rf_ids *ids, const taken *value) {
     ids->table[i] = number + 1;
 }
 
-/* Frees the slot of `t`. It must not be in `times`. */
+static body *find_body(const rf_ids *ids, const rf_id *id) {
+    for (uint32_t i = 0; i < ids->body_capacity; i++) {
+        body *b = &ids->bodies[i];
+        if (b->used && memcmp(b->id.bytes, id->bytes, sizeof id->bytes) == 0) {
+            return b;
+        }
+    }
+    return NULL;
+}
+
+static body *free_body(const rf_ids *ids) {
+    for (uint32_t i = 0; i < ids->body_capacity; i++) {
+        if (!ids->bodies[i].used) {
+            return &ids->bodies[i];
+        }
+    }
+    return NULL;
+}
+
+static void drop_body(const rf_ids *ids, const rf_id *id) {
+    body *b = find_body(ids, id);
+    if (b != NULL) {
+        b->used = false;
+    }
+}
+
+/* Frees the slot of `t`, and its body. It must not be in `times`. */
 static void free_id(rf_ids *ids, taken *t) {
+    drop_body(ids, &t->id);
     uint32_t number = (uint32_t)(t - ids->slots);
     uint32_t hole = home_of(ids, &t->id);
     while (ids->table[hole] != number + 1) {
@@ -573,6 +765,15 @@ static void end_id(rf_ids *ids, taken *t) {
         at = (at - 1) / 2;
     }
     ids->times[at] = number;
+}
+
+/* Ends an id whose body did not arrive in full: nothing is sent for it, and it stays kept, so
+ * that no later copy of it runs. */
+static void give_up_body(rf_ids *ids, taken *t) {
+    drop_body(ids, &t->id);
+    t->arriving = false;
+    t->stopped = true;
+    end_id(ids, t);
 }
 
 /* Forgets the ended id with the earliest deadline: `ids->timed` is not 0. */
@@ -609,6 +810,192 @@ static uint64_t local_deadline(const rf_peer *peer, uint64_t theirs) {
     return since(peer->read_at, peer->their_clock - theirs);
 }
 
+/* A known id never runs again (rule 9). A marked copy of it asks for its replies, once on a
+ * connection (rule 12). */
+static void ask_repeat(const rf_peer *peer, taken *known, rf_event *event) {
+    if (!known->stopped && known->brought_on != peer->connection &&
+        known->repeated_on != peer->connection) {
+        known->repeated_on = peer->connection;
+        event->kind = RF_EV_REPEAT;
+        event->id = known->id;
+        event->number = known->replies;
+        event->ended = known->ended;
+    }
+}
+
+static void start_body(rf_event *event, const body *b, uint8_t flags, rf_bytes key) {
+    event->kind = RF_EV_BODY_START;
+    event->id = b->id;
+    event->flags = flags & RF_REQUEST_REPEAT;
+    event->deadline = b->deadline;
+    event->number = b->have;
+    event->total = b->total;
+    event->key = key;
+}
+
+/* A marked offer of a body that this side knows: an id that is kept. */
+static rf_status read_offer_again(rf_peer *peer, const rf_header *header, taken *known,
+                                  uint64_t total, uint64_t tag, rf_bytes key, rf_event *event) {
+    body *b = find_body(peer->ids, &header->id);
+    if (known->arriving) {
+        if (b == NULL || b->on == peer->connection) {
+            return RF_OK; /* a connection carries one copy (rule 12) */
+        }
+        if (b->tag == tag && b->total != total) {
+            return close_link(peer, RF_ERR_BODY, event);
+        }
+        if (b->tag != tag) {
+            /* Rule C7: another body under the same id. The bytes held are of the earlier one. */
+            b->tag = tag;
+            b->total = total;
+            b->have = 0;
+            b->taken = 0;
+        }
+        b->on = peer->connection;
+        b->owes = true;
+        start_body(event, b, header->flags, key);
+        return RF_OK;
+    }
+    if (known->stopped) {
+        return RF_OK; /* rule 18 */
+    }
+    if (b != NULL && b->tag == tag && b->total == total) {
+        /* Complete, and the caller still stores it: the ACK goes to this connection. */
+        b->on = peer->connection;
+        b->owes = true;
+    } else {
+        /* The request has its body. The ACK of the whole offer says: send nothing. */
+        rf_header ack = {.kind = RF_ACK, .id = header->id, .argument = total};
+        if (!queue(peer, &ack)) {
+            return RF_WOULD_BLOCK;
+        }
+        drop_body(peer->ids, &header->id);
+    }
+    ask_repeat(peer, known, event);
+    return RF_OK;
+}
+
+/* A REQUEST whose body comes in chunks: its body is the offer. */
+static rf_status read_offer(rf_peer *peer, const rf_header *header, const uint8_t *in, size_t len,
+                            uint64_t now, size_t *used, rf_event *event) {
+    size_t size = (size_t)RF_HEADER_SIZE + header->key_len + RF_OFFER_SIZE;
+    if (len - RF_HEADER_SIZE < header->key_len) {
+        return RF_NEED_MORE;
+    }
+    rf_bytes key = {.ptr = in + RF_HEADER_SIZE, .len = header->key_len};
+    if (rf_key_check(key) != RF_OK) {
+        return close_link(peer, RF_ERR_KEY, event);
+    }
+    if (len < size) {
+        return RF_NEED_MORE;
+    }
+    uint64_t total = load_u64(key.ptr + key.len);
+    uint64_t tag = load_u64(key.ptr + key.len + 8);
+    if (total == 0) {
+        return close_link(peer, RF_ERR_BODY, event);
+    }
+    uint64_t deadline = local_deadline(peer, header->argument);
+    bool marked = (header->flags & RF_REQUEST_REPEAT) != 0;
+    taken *known = find_taken(peer, &header->id);
+    if (now >= deadline || (known != NULL && !marked)) {
+        *used = size;
+        return RF_OK;
+    }
+    if (known != NULL) {
+        rf_status status = read_offer_again(peer, header, known, total, tag, key, event);
+        if (status == RF_OK) {
+            *used = size;
+        }
+        return status;
+    }
+    body *b = free_body(peer->ids);
+    if (peer->ids->free == 0 || b == NULL || deadline - now > peer->config.max_deadline_ms) {
+        /* A copy marked as sent again is never refused (rule 11). */
+        rf_header busy = {.kind = RF_END, .flags = RF_END_BUSY, .id = header->id};
+        if (!marked && !queue(peer, &busy)) {
+            return RF_WOULD_BLOCK;
+        }
+        *used = size;
+        return RF_OK;
+    }
+    taken made = {.id = header->id,
+                  .deadline = deadline,
+                  .brought_on = peer->connection,
+                  .marked = marked,
+                  .arriving = true};
+    keep_id(peer->ids, &made);
+    *b = (body){.id = header->id,
+                .total = total,
+                .tag = tag,
+                .on = peer->connection,
+                .deadline = deadline,
+                .used = true,
+                .owes = true};
+    start_body(event, b, header->flags, key);
+    *used = size;
+    return RF_OK;
+}
+
+static rf_status read_data(rf_peer *peer, const rf_header *header, const uint8_t *in, size_t len,
+                           uint64_t now, size_t *used, rf_event *event) {
+    body *b = find_body(peer->ids, &header->id);
+    /* A body that is over, or that another connection offered since: dropped. */
+    if (b == NULL || b->on != peer->connection || now >= b->deadline) {
+        return drop(peer, header, len, used);
+    }
+    /* Rules C3 and C6: after the first ACK, from the next byte, within the window. */
+    if (b->answered_on != peer->connection || header->argument != b->have ||
+        header->body_len > b->total - b->have ||
+        b->have - b->told > RF_WINDOW - header->body_len) {
+        return close_link(peer, RF_ERR_CHUNK, event);
+    }
+    size_t size = (size_t)RF_HEADER_SIZE + header->body_len;
+    if (len < size) {
+        return RF_NEED_MORE;
+    }
+    b->have += header->body_len;
+    event->kind = RF_EV_BODY_DATA;
+    event->id = b->id;
+    event->number = header->argument;
+    event->total = b->total;
+    event->body = (rf_bytes){.ptr = in + RF_HEADER_SIZE, .len = header->body_len};
+    if (b->have == b->total) {
+        event->flags = RF_BODY_LAST;
+        taken *t = find_taken(peer, &header->id);
+        if (t != NULL) {
+            t->arriving = false;
+        }
+    }
+    *used = size;
+    return RF_OK;
+}
+
+static rf_status read_ack(rf_peer *peer, const rf_header *header, uint64_t now, size_t *used,
+                          rf_event *event) {
+    *used = RF_HEADER_SIZE;
+    request *r = find_open(peer, &header->id);
+    /* An ACK answers a copy of this connection. Any other one is dropped. */
+    if (r == NULL || r->total == 0 || r->sent_on != peer->connection || now >= r->deadline) {
+        return RF_OK;
+    }
+    uint64_t number = header->argument;
+    bool first = r->answered_on != peer->connection;
+    if (number > r->total || (!first && (number < r->acked || number > r->next))) {
+        *used = 0;
+        return close_link(peer, RF_ERR_CHUNK, event);
+    }
+    if (first) {
+        r->answered_on = peer->connection;
+        r->next = number; /* rule C3: go on from what the other side has */
+    }
+    r->acked = number;
+    event->kind = RF_EV_BODY_ACK;
+    event->id = r->id;
+    event->number = number;
+    event->total = r->total;
+    return RF_OK;
+}
+
 static rf_status read_request(rf_peer *peer, const rf_header *header, const uint8_t *in,
                               size_t len, uint64_t now, size_t *used, rf_event *event) {
     if (len - RF_HEADER_SIZE < header->key_len) {
@@ -625,15 +1012,9 @@ static rf_status read_request(rf_peer *peer, const rf_header *header, const uint
     bool marked = (header->flags & RF_REQUEST_REPEAT) != 0;
     taken *known = find_taken(peer, &header->id);
     if (known != NULL) {
-        /* A known id never runs again (rule 9). A connection carries one copy (rule 12), so
-         * a second one asks for nothing. */
-        if (marked && !known->stopped && known->brought_on != peer->connection &&
-            known->repeated_on != peer->connection) {
-            known->repeated_on = peer->connection;
-            event->kind = RF_EV_REPEAT;
-            event->id = known->id;
-            event->number = known->replies;
-            event->ended = known->ended;
+        /* A copy with an inline body asks for nothing while the body comes in chunks. */
+        if (marked && !known->arriving) {
+            ask_repeat(peer, known, event);
         }
         return drop(peer, header, len, used);
     }
@@ -670,9 +1051,15 @@ static rf_status read_stop(rf_peer *peer, const rf_header *header, size_t *used,
     taken *t = find_taken(peer, &header->id);
     /* A STOP for an id that is not known, or has ended, is dropped. The id stays (rule 18). */
     if (t != NULL && !t->ended && !t->stopped) {
-        t->stopped = true;
-        event->kind = RF_EV_STOP;
         event->id = header->id;
+        if (t->arriving) {
+            event->kind = RF_EV_BODY_DROPPED; /* no handler runs: the core ends the id */
+            give_up_body(peer->ids, t);
+        } else {
+            event->kind = RF_EV_STOP;
+            t->stopped = true;
+            drop_body(peer->ids, &t->id); /* nothing more is acknowledged */
+        }
     }
     return RF_OK;
 }
@@ -700,7 +1087,7 @@ rf_status rf_reply(rf_peer *peer, rf_id id, size_t body_len, uint8_t flags,
     if (t == NULL) {
         return RF_ERR_UNKNOWN_ID;
     }
-    if (t->ended) {
+    if (t->ended || t->arriving) {
         return RF_ERR_STATE;
     }
     if (t->stopped) {
@@ -725,7 +1112,7 @@ rf_status rf_end(rf_peer *peer, rf_id id, uint8_t header[RF_HEADER_SIZE]) {
     if (t == NULL) {
         return RF_ERR_UNKNOWN_ID;
     }
-    if (t->ended) {
+    if (t->ended || t->arriving) {
         return RF_ERR_STATE;
     }
     if (t->stopped) {
@@ -744,7 +1131,8 @@ rf_status rf_end(rf_peer *peer, rf_id id, uint8_t header[RF_HEADER_SIZE]) {
 }
 
 rf_status rf_refuse(rf_peer *peer, rf_id id, uint8_t end_flag, uint8_t header[RF_HEADER_SIZE]) {
-    if (end_flag != RF_END_BUSY && end_flag != RF_END_NO_HANDLER) {
+    if (end_flag != RF_END_BUSY && end_flag != RF_END_NO_HANDLER &&
+        end_flag != RF_END_TOO_LARGE) {
         return RF_ERR_FLAGS;
     }
     taken *t = find_taken(peer, &id);
@@ -753,6 +1141,9 @@ rf_status rf_refuse(rf_peer *peer, rf_id id, uint8_t end_flag, uint8_t header[RF
     }
     if (t->ended || t->replies > 0) {
         return RF_ERR_STATE;
+    }
+    if (end_flag == RF_END_TOO_LARGE && !t->arriving) {
+        return RF_ERR_FLAGS;
     }
     if (t->stopped) {
         /* Rule 18: nothing is sent and the id is kept, so a later copy does not run. */
@@ -782,7 +1173,7 @@ static rf_status again(rf_peer *peer, const rf_id *id, const taken **found) {
     if (*found == NULL) {
         return RF_ERR_UNKNOWN_ID;
     }
-    if ((*found)->stopped) {
+    if ((*found)->stopped || (*found)->arriving) {
         return RF_ERR_STATE;
     }
     return peer->out_len > 0 ? RF_WOULD_BLOCK : RF_OK;
@@ -814,6 +1205,21 @@ rf_status rf_end_again(rf_peer *peer, rf_id id, uint8_t header[RF_HEADER_SIZE]) 
         return RF_ERR_STATE;
     }
     return answer_header(peer, RF_END, 0, id, t->replies, 0, header);
+}
+
+rf_status rf_body_taken(rf_peer *peer, rf_id id, uint64_t upto) {
+    body *b = find_body(peer->ids, &id);
+    if (b == NULL) {
+        return RF_ERR_UNKNOWN_ID;
+    }
+    if (upto < b->taken || upto > b->have) {
+        return RF_ERR_STATE;
+    }
+    if (upto != b->taken) {
+        b->taken = upto;
+        b->owes = true;
+    }
+    return RF_OK;
 }
 
 static watch *find_watch(rf_peer *peer, const rf_id *id) {
@@ -1152,11 +1558,13 @@ rf_status rf_input(rf_peer *peer, const uint8_t *in, size_t len, uint64_t now, s
     if ((peer->link == LINK_CLOCK) != (header.kind == RF_CLOCK)) {
         return close_link(peer, RF_ERR_HANDSHAKE, event);
     }
-    /* This side announces no RF_CAP_CHUNKS, so a frame of chunks is a protocol error. */
-    if (header.kind == RF_DATA || header.kind == RF_ACK) {
+    /* Frames of chunks need the bit on both prefaces. Replies do not come in chunks yet. */
+    bool chunk = header.kind == RF_DATA || header.kind == RF_ACK;
+    if (chunk && !takes_chunks(peer)) {
         return close_link(peer, RF_ERR_KIND, event);
     }
-    if (of_chunks(&header)) {
+    if ((of_chunks(&header) && (!takes_chunks(peer) || header.kind == RF_REPLY)) ||
+        (chunk && (header.flags & RF_BODY_REPLY) != 0)) {
         return close_link(peer, RF_ERR_FLAGS, event);
     }
     if (header.kind == RF_CLOCK) {
@@ -1185,6 +1593,12 @@ rf_status rf_input(rf_peer *peer, const uint8_t *in, size_t len, uint64_t now, s
     if (header.kind == RF_STOP) {
         return read_stop(peer, &header, used, event);
     }
+    if (header.kind == RF_DATA) {
+        return read_data(peer, &header, in, len, now, used, event);
+    }
+    if (header.kind == RF_ACK) {
+        return read_ack(peer, &header, now, used, event);
+    }
     if (header.kind == RF_VALUE) {
         return read_value(peer, &header, in, len, used, event);
     }
@@ -1198,6 +1612,9 @@ rf_status rf_input(rf_peer *peer, const uint8_t *in, size_t len, uint64_t now, s
         }
         return read_watch(peer, &header, in, len, used, event);
     }
+    if ((header.flags & RF_REQUEST_CHUNKED) != 0) {
+        return read_offer(peer, &header, in, len, now, used, event);
+    }
     return read_request(peer, &header, in, len, now, used, event);
 }
 
@@ -1210,7 +1627,8 @@ static bool to_watch_again(const rf_peer *peer, const watch *w) {
 /* Whether an open request waits for RF_EV_RESEND on this connection. */
 static bool to_resend(const rf_peer *peer, const request *r) {
     return peer->link == LINK_READY && drops_repeats(peer) && r->used && !r->stopping &&
-           r->sent_on != peer->connection && r->asked_on != peer->connection;
+           r->sent_on != peer->connection && r->asked_on != peer->connection &&
+           (r->total == 0 || takes_chunks(peer));
 }
 
 /* Queues the STOPs that waited for this connection. Without room, a later call goes on. */
@@ -1283,6 +1701,21 @@ void rf_poll(rf_peer *peer, uint64_t now, rf_event *event) {
             return;
         }
     }
+    /* Rule C8: at the deadline the bytes of a body are dropped. */
+    for (uint32_t i = 0; i < peer->ids->body_capacity; i++) {
+        body *b = &peer->ids->bodies[i];
+        if (!b->used || now < b->deadline) {
+            continue;
+        }
+        taken *t = find_taken(peer, &b->id);
+        if (t != NULL && t->arriving) {
+            event->kind = RF_EV_BODY_DROPPED;
+            event->id = b->id;
+            give_up_body(peer->ids, t);
+            return;
+        }
+        b->used = false; /* complete: only its last ACK was still due */
+    }
     /* Only ended ids are in the heap: a handler that never ends keeps its id (rule 7). */
     if (peer->ids->timed > 0) {
         const taken *first = &peer->ids->slots[peer->ids->times[0]];
@@ -1324,6 +1757,11 @@ uint64_t rf_next_time(const rf_peer *peer) {
     for (uint32_t i = 0; i < peer->config.max_watches; i++) {
         if (to_watch_again(peer, &peer->watches[i])) {
             next = 0;
+        }
+    }
+    for (uint32_t i = 0; i < peer->ids->body_capacity; i++) {
+        if (peer->ids->bodies[i].used) {
+            next = earlier(next, peer->ids->bodies[i].deadline);
         }
     }
     return next;

@@ -184,7 +184,7 @@ static void test_protocol_errors(void) {
     expect_close(bytes, total, RF_ERR_KIND);
 }
 
-/* The frames of chunks: this side announces no capability bit for them. */
+/* The frames of chunks, to a side with max_bodies 0, the default. */
 static void test_chunks_are_refused(void) {
     const struct {
         rf_header header;
