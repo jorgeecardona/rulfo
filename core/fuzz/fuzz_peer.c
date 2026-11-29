@@ -75,6 +75,7 @@ typedef struct {
     bool ended[IDS];           /* a known id whose end was made */
     bool stopped[IDS];         /* a known id that got RF_EV_STOP */
     size_t stops;              /* RF_EV_STOP events so far */
+    bool stopping[IDS];        /* stopped without a connection: the core may send its STOP */
 } world;
 
 static rf_id id_of(uint8_t n) {
@@ -321,6 +322,10 @@ static void check_output(world *w, size_t cap) {
                     REQUIRE(w->asked[n] > 0);
                     w->asked[n]--;
                 }
+            } else if (header.kind == RF_STOP) {
+                /* Rule 17: one STOP for each, on a connection that can be used. */
+                REQUIRE(n < IDS && w->stopping[n] && takes_stops(w));
+                w->stopping[n] = false;
             } else if (header.kind != RF_CLOCK && header.kind != RF_PING) {
                 REQUIRE(header.kind == RF_END && header.flags == RF_END_BUSY);
                 if (w->clean && n < IDS) {
@@ -646,6 +651,7 @@ static void call_stop(world *w, uint8_t n) {
     case RF_OFFLINE:
         REQUIRE(w->open[n] && !takes_stops(w) && untouched(header));
         w->open[n] = false;
+        w->stopping[n] = !w->ready;
         break;
     case RF_WOULD_BLOCK:
         REQUIRE(w->open[n] && takes_stops(w) && untouched(header));
@@ -767,6 +773,7 @@ static void call(world *w, source *s) {
         if (rf_request(w->peer, id_of(n), key, take(s) % 80, deadline, repeat, w->now, header) ==
             RF_OK) {
             REQUIRE(deadline > w->now);
+            w->stopping[n] = false; /* its slot is free, or was taken for this one */
             if (!w->open[n]) {
                 w->open[n] = true;
                 w->replies[n] = 0;
@@ -860,6 +867,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     REQUIRE(rf_peer_init(memory, memory_size, &config, &w.peer) == RF_OK);
     while (s.len > 0) {
         call(&w, &s);
+        uint32_t waiting = 0;
+        for (size_t n = 0; n < IDS; n++) {
+            waiting += w.stopping[n] ? 1u : 0u;
+        }
+        REQUIRE(rf_stops_waiting(w.peer) <= waiting);
     }
     /* At the end of time every open request has had its one outcome. */
     w.now = UINT64_MAX;
