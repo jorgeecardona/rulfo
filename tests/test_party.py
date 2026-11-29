@@ -210,31 +210,95 @@ def test_busy_after_a_takeover_forgets_the_id_and_refuses_nobody() -> None:
     run(test)
 
 
-def test_a_party_is_dropped_with_its_last_peer() -> None:
+def shared(server: Server) -> int:
+    """Parties for which ``server`` keeps a store."""
+    return len(server._shared)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+
+
+SHORT = Config(handshake=0.1, keep=0.1)
+
+
+def test_a_name_is_dropped_when_it_answers_no_kept_id() -> None:
     async def test() -> None:
         gate = Gate()
         gate.open.set()
-        config = Config(handshake=0.1, keep=0.1)
-        server = Server(handlers={"gate": gate}, config=config, clock=clock, party_of=process)
-
-        def shared() -> int:
-            return len(server._shared)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
-
+        server = Server(handlers={"gate": gate}, config=SHORT, clock=clock, party_of=process)
         async with replicas(server) as net:
             first = await net.join("api-1")
             await net.join("api-2")
-            await copy(first, os.urandom(16), clock() + 100, again=False)
+            request_id, deadline = os.urandom(16), clock() + 300
+            await copy(first, request_id, deadline, again=False)
             await net.cut("api-1")
             await net.cut("api-2")
             await net.join("web-1")  # a new connection drops the idle peers
-            # The id is kept for the whole party, so both names are.
-            assert kept(server, "api-1")
-            assert kept(server, "api-2")
-            await asyncio.sleep(0.4)
+            assert kept(server, "api-1")  # it got the copy of the kept id
+            assert not kept(server, "api-2")  # another name of the party keeps nothing
+            await asyncio.sleep(0.6)
             await net.join("web-2")
             assert not kept(server, "api-1")
+            assert shared(server) == 1  # of "web"
+
+    run(test)
+
+
+def test_the_id_stays_when_the_name_that_sent_it_is_dropped() -> None:
+    async def test() -> None:
+        gate = Gate()
+        gate.open.set()
+        server = Server(handlers={"gate": gate}, clock=clock, party_of=process)
+        async with replicas(server) as net:
+            first, second = await net.join("api-1"), await net.join("api-2")
+            request_id, deadline = os.urandom(16), clock() + LONG_MS
+            done = await copy(first, request_id, deadline, again=False)
+            assert await copy(second, request_id, deadline, again=True) == done
+            await net.cut("api-1")
+            await net.join("web-1")
+            assert not kept(server, "api-1")  # the second one answers the id now
+            third = await net.join("api-3")
+            assert await copy(third, request_id, deadline, again=True) == done
+            assert gate.started == [b"x"]
+
+    run(test)
+
+
+def test_an_id_given_up_after_a_takeover_is_forgotten_by_the_name_that_answers() -> None:
+    """The handler ends on the Peer of the first name, which is then dropped.
+
+    It sends no reply: a stored one would wake the other Peer at the deadline anyway.
+    """
+
+    async def test() -> None:
+        started: list[bytes] = []
+        gone = asyncio.Event()
+
+        async def silent(request: Request) -> None:
+            started.append(request.body)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                gone.set()
+
+        server = Server(handlers={"gate": silent}, config=SHORT, clock=clock, party_of=process)
+        async with replicas(server) as net:
+            first, second = await net.join("api-1"), await net.join("api-2")
+            request_id, deadline = os.urandom(16), clock() + 300
+            lost = copy(first, request_id, deadline, again=False)
+            await until(lambda: len(started) == 1)
+            taken = copy(second, request_id, deadline, again=True)
+            await asyncio.sleep(0.02)
+            await net.cut("api-1")
+            await net.cut("api-2")
+            await asyncio.gather(lost, taken)
+            await gone.wait()
+            await asyncio.sleep(0)
+            # The name that answers the id wakes to forget it, also without a connection.
+            answers = server._parties["api-2"].peer  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+            assert answers._timer is not None  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+            await asyncio.sleep(0.4)
+            await net.join("web-1")
+            assert not kept(server, "api-1")
             assert not kept(server, "api-2")
-            assert shared() == 1
+            assert shared(server) == 1
 
     run(test)
 

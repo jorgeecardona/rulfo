@@ -661,6 +661,7 @@ static void test_a_shared_store_checks_its_settings(void) {
     CHECK(room != NULL);
     rf_peer *peer = NULL;
     CHECK(rf_peer_init_shared(room, size, &config, ids, &peer) == RF_ERR_CONFIG);
+    CHECK(rf_peer_init_shared(room, size, &config, NULL, &peer) == RF_ERR_MEMORY);
     rf_config own = config;
     own.max_ids = 0;
     own.keep_ms++;

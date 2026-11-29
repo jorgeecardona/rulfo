@@ -197,7 +197,8 @@ server = rulfo.Server(handlers=handlers, party_of=party_of)
   names one result only when that is right, and check the names.
 - `max_ids` and `replay_bytes` count for the party. `max_running` counts for each name.
 - The ids of a party take about 280 KB of memory once, and each name about 11 KB more.
-- The `Peer` objects of a party are kept while one of its ids is kept.
+- The `Peer` of a name is kept while it got the newest copy of an id that is kept, as without
+  `party_of`.
 - `party_of` must give the same result for a name every time. It can be called before the name
   connects.
 - Several server processes share nothing: all names of a party must reach one of them.

@@ -219,6 +219,7 @@ class PeerState:
         else:
             status = lib.rf_peer_init_shared(self._memory, size, settings, ids.core, made)
         self._ids = ids or Ids()
+        self._answering = 0  # ids of which this state got the newest copy
         if status != lib.RF_OK:
             raise _fail(status)
         self._peer = made[0]
@@ -276,7 +277,7 @@ class PeerState:
 
         Dropping an idle object loses nothing.
         """
-        held = self._open or self._ids.taken or self._watches
+        held = self._open or self._answering or self._watches
         return not held and not lib.rf_stops_waiting(self._peer)
 
     @property
@@ -787,8 +788,20 @@ class PeerState:
         """
         return self._ids.newest.get(request_id, self)
 
-    def _take(self, request_id: bytes, deadline: int) -> None:
+    def _answers(self, request_id: bytes) -> None:
+        """This state got the newest copy: the rest of the answer goes through it."""
+        self._left(request_id)
         self._ids.newest[request_id] = self
+        self._answering += 1
+
+    def _left(self, request_id: bytes) -> None:
+        """No state answers ``request_id``, until one gets a copy."""
+        before = self._ids.newest.pop(request_id, None)
+        if before is not None:
+            before._answering -= 1  # noqa: SLF001 -- of the same party
+
+    def _take(self, request_id: bytes, deadline: int) -> None:
+        self._answers(request_id)
         storing = self.config.replay_bytes > 0
         self._ids.taken[request_id] = _Taken(deadline, [] if storing else None)
 
@@ -816,14 +829,14 @@ class PeerState:
         taken.replies = None
 
     def _drop_taken(self, request_id: bytes) -> None:
-        self._ids.newest.pop(request_id, None)
+        self._left(request_id)
         taken = self._ids.taken.pop(request_id, None)
         if taken is not None:
             self._unstore(taken)
 
     def _send_again(self, request_id: bytes) -> None:
         """Sends every stored reply and the end, or nothing when they are not stored."""
-        self._ids.newest[request_id] = self  # a repeat: the requester is on this connection now
+        self._answers(request_id)  # a repeat: the requester is on this connection now
         taken = self._ids.taken.get(request_id)
         if taken is None or taken.replies is None:
             return

@@ -1069,7 +1069,7 @@ class Peer:
             # Cancelled before its first step, so ``_handle`` did not run: end the request here,
             # or its id is never forgotten.
             with contextlib.suppress(CallError):
-                self._state.give_up(request_id)
+                self._give_up(request_id)
             self._after()
 
     def _newest(self, request_id: bytes) -> Peer:
@@ -1081,6 +1081,14 @@ class Peer:
         answers = self._newest(request_id)
         call(answers._state)  # noqa: SLF001 -- a Peer of the same party
         answers._after()  # noqa: SLF001
+
+    def _give_up(self, request_id: bytes) -> None:
+        """Ends a request whose handler did not finish.
+
+        The ``Peer`` that answers it makes the call, so its timer is set for the time at which the
+        id is forgotten: this one may be dropped before.
+        """
+        self._answer(request_id, lambda state: state.give_up(request_id))
 
     def _answer_failure(self, request: Request, error: Exception, *, replied: bool) -> None:
         """Refuses a request whose handler raised ``Busy``, and reports any other error."""
@@ -1098,7 +1106,11 @@ class Peer:
 
     async def _reply(self, request_id: bytes, run: _Run, body: bytes, *, error: bool) -> None:
         """Sends one reply of a handler: what ``Request.reply`` does."""
-        await self._newest(request_id)._drain()  # noqa: SLF001
+        while True:  # a second process can take the request over during the wait
+            answers = self._newest(request_id)
+            await answers._drain()  # noqa: SLF001
+            if self._newest(request_id) is answers:
+                break
         if run.done:
             msg = "the handler of this request has finished"
             raise RuntimeError(msg)
@@ -1128,15 +1140,15 @@ class Peer:
                     await request.reply(result)
         except Exception as error:  # noqa: BLE001 -- every failure of a handler is answered
             if limit.expired():
-                self._state.give_up(request.id)
+                self._give_up(request.id)
             else:
                 self._answer_failure(request, error, replied=run.replies > 0)
         except BaseException:  # cancelled: it did not finish
-            self._state.give_up(request.id)
+            self._give_up(request.id)
             raise
         else:
             if limit.expired():  # the handler kept running through its cancellation
-                self._state.give_up(request.id)
+                self._give_up(request.id)
             else:
                 self._answer(request.id, lambda state: state.end(request.id))
         finally:

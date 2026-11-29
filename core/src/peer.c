@@ -245,6 +245,9 @@ rf_status rf_peer_init(void *memory, size_t len, const rf_config *config, rf_pee
 
 rf_status rf_peer_init_shared(void *memory, size_t len, const rf_config *config, rf_ids *ids,
                               rf_peer **peer) {
+    if (ids == NULL) {
+        return RF_ERR_MEMORY;
+    }
     if (config->max_ids != 0 || config->keep_ms != ids->keep_ms) {
         return RF_ERR_CONFIG;
     }

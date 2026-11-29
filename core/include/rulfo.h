@@ -327,7 +327,8 @@ size_t rf_ids_size(const rf_config *config);
 rf_status rf_ids_init(void *memory, size_t len, const rf_config *config, rf_ids **ids);
 
 /* rf_peer_init for a peer that keeps its ids in `ids`. config->max_ids must be 0, and
- * config->keep_ms the one of the store: RF_ERR_CONFIG otherwise. */
+ * config->keep_ms the one of the store: RF_ERR_CONFIG otherwise. RF_ERR_MEMORY also for no
+ * store. */
 rf_status rf_peer_init_shared(void *memory, size_t len, const rf_config *config, rf_ids *ids,
                               rf_peer **peer);
 
@@ -368,7 +369,7 @@ rf_status rf_input(rf_peer *peer, const uint8_t *in, size_t len, uint64_t now, s
  * RF_ERR_EXPIRED, RF_ERR_FULL, and a codec status for a bad key or length.
  * RF_ERR_STATE: `id` already has a copy without an end on this connection; or it is open and
  * `repeat` is 0 or the deadline differs; or `repeat` is set and the other side does not drop
- * repeated ids. */
+ * repeated ids; or `id` was stopped and its STOP still waits for a connection (see rf_stop). */
 rf_status rf_request(rf_peer *peer, rf_id id, rf_bytes key, size_t body_len, uint64_t deadline,
                      int repeat, uint64_t now, uint8_t header[RF_HEADER_SIZE]);
 

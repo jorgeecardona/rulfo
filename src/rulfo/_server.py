@@ -35,7 +35,8 @@ class Server:
     next connection arrives. A ``Peer`` with an open ``Watch`` is not idle.
 
     Each ``Peer`` allocates memory (about 290 KB with the default ``max_ids``), and the limits of
-    ``config`` count for each party separately.
+    ``config`` count for each name separately. With ``party_of``, ``max_ids`` and
+    ``replay_bytes`` count for each party.
 
     Use it from one event loop.
 

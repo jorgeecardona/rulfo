@@ -2,7 +2,7 @@
 title: "A request that is stopped without a connection runs to its end"
 status: done
 area: core
-fixed_in: 0.1.34
+fixed_in: 0.1.38
 filed: 2026-11-28
 scope: S
 verify: test
@@ -20,4 +20,4 @@ the next connection. That costs one slot for each id, in `max_requests` or in a 
 
 Do it when a program reconnects often and has handlers that run long.
 
-Fixed in 0.1.34: the core keeps the request and sends the STOP on a later connection.
+Fixed in 0.1.38: the core keeps the request and sends the STOP on a later connection.
