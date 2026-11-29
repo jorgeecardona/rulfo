@@ -145,17 +145,97 @@ def test_a_peer_of_0_1_26_gets_no_stop_and_nothing_else_that_is_new() -> None:
     assert kinds(bytes(to_old)) == [0x04, REQUEST]
 
 
-def test_no_stop_without_a_connection_and_none_on_the_next_one() -> None:
+def test_a_stop_without_a_connection_goes_on_the_next_one() -> None:
     link = Link()
     link.connect()
     link.request()
     link.disconnect()
     link.requester.abandon(ID, stop=True)
     assert link.requester.data_to_send() == b""
+    assert not link.requester.idle
+    assert link.requester.next_time() == 1000
     link.ran.clear()
     link.connect()
-    assert link.ran == [link.ran[0]]  # only Ready: no copy and no STOP
+    assert link.ran[1:] == [StopReceived(ID)]  # after Ready: the STOP and no copy
     assert link.requester.idle
+
+
+def test_a_stop_that_waits_is_dropped_at_the_deadline() -> None:
+    link = Link()
+    link.connect()
+    link.request()
+    link.disconnect()
+    link.requester.abandon(ID, stop=True)
+    assert link.requester.poll(999) == []
+    assert not link.requester.idle
+    assert link.requester.poll(1000) == []  # no outcome (rule 15)
+    assert link.requester.idle
+
+
+@pytest.mark.parametrize("copy", [False, True], ids=["request", "request_copy"])
+def test_a_call_cancelled_without_a_connection_stops_the_handler_later(copy: bool) -> None:  # noqa: FBT001
+    async def test() -> None:
+        gate = Gate()
+        async with wired({"gate": gate}) as wire:
+            call = (
+                wire.client.request_copy(
+                    os.urandom(16),
+                    "gate",
+                    deadline_ms=_boot_clock() + LONG * 1000,
+                    sent_before=False,
+                    stop=True,
+                )
+                if copy
+                else wire.client.request("gate", timeout=LONG)
+            )
+            asking = asyncio.create_task(call)
+            await until(lambda: len(gate.started) == 1)
+            await wire.disconnect()
+            asking.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asking
+            await asyncio.sleep(0.02)
+            assert not gate.cancelled
+            assert not wire.client.idle
+            await wire.connect()
+            await soon(lambda: gate.cancelled and not wire.server.running)
+            await until(lambda: wire.client.idle)
+
+    run(test)
+
+
+def test_a_server_keeps_the_peer_that_still_has_to_send_a_stop() -> None:
+    async def test() -> None:
+        gate = Gate()
+        server = Server(clock=clock)
+        client = Peer(handlers={"gate": gate}, clock=clock)
+        tasks: list[asyncio.Task[None]] = []
+
+        async def join(name: str, peer: Peer) -> Transport:
+            near, far = memory_pair()
+            tasks.append(asyncio.create_task(peer.serve(near)))
+            tasks.append(asyncio.create_task(server.serve(name, far)))
+            await until(lambda: name in server.connected)
+            return near
+
+        near = await join("a", client)
+        asking = asyncio.create_task(server.request("a", "gate", timeout=LONG))
+        await until(lambda: len(gate.started) == 1)
+        await near.close()
+        await until(lambda: "a" not in server.connected and not client.connected)
+        asking.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asking
+        other = Peer(clock=clock)
+        await join("b", other)  # a new connection drops the idle peers
+        await join("a", client)
+        await soon(lambda: gate.cancelled and not client.running)
+        await server.aclose()
+        for peer in (client, other):
+            await peer.aclose()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    run(test)
 
 
 def test_a_stop_follows_the_copy_that_was_sent_again() -> None:

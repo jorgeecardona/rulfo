@@ -67,10 +67,11 @@ Rules:
     sent again. Without a connection it waits for one until the deadline: `unroutable` would say
     that nothing ran. It sends such a copy only to a replier that drops repeated ids, as in
     rule 6.
-17. A requester that stops waiting (rule 15) may send a STOP with the id, on the connection it
-    has, to a replier whose preface has the stop bit. It sends the STOP only when no other
-    process sends a copy of that id, now or later: a process that hands a request over to
-    another one sends no STOP. A STOP has no answer.
+17. A requester that stops waiting (rule 15) may send a STOP with the id to a replier whose
+    preface has the stop bit: on the connection it has, or, when it has none that can be used, on
+    a later one before the deadline. It sends the STOP only when no other process sends a copy
+    of that id, now or later: a process that hands a request over to another one sends no STOP.
+    A STOP has no answer.
 18. A replier that reads a STOP for an id that it took, and that has no end, cancels the handler.
     From then on it sends no reply and no end for that id, also not again after a copy marked as
     sent again. It keeps the id as rule 7 says. It drops a STOP for an id that it does not know,
@@ -87,8 +88,9 @@ only the program knows rule 17 there: whether another process sends the same id.
 
 A STOP stops nothing in these cases, and the handler then runs to its end or to its deadline:
 
-- The requester has no connection when it stops waiting, or the handshake is not done. No STOP
-  is sent, also not on a later connection.
+- The requester has no connection when it stops waiting, and gets none before the deadline. The
+  C core keeps such a request in one of `max_requests` until the STOP is sent. A new request that
+  needs the place takes it, and that STOP is never sent.
 - The replier has no stop bit: rulfo 0.1.26 and older.
 - The connection ends before the replier reads the STOP.
 - The replier reads the STOP before the copy. One `rf_peer` reads one connection at a time, so

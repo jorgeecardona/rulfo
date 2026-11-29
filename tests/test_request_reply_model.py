@@ -452,6 +452,17 @@ def test_a_stop_lost_with_its_connection_stops_nothing() -> None:
     assert _reachable(replace(STOP, redeliveries=0), ended_after_the_drop)
 
 
+def test_a_requester_without_a_connection_stops_the_handler_on_the_next_one() -> None:
+    def stopped_later(s: World) -> bool:
+        return s.offline and s.repliers[0].stopped and not s.stop_waits
+
+    assert _reachable(STOP, stopped_later)
+    # rulfo 0.1.31 sends none.
+    assert not _reachable(
+        replace(STOP, stops_later=False), lambda s: s.offline and s.repliers[0].stopped
+    )
+
+
 def test_a_copy_read_after_the_stop_does_not_run_again() -> None:
     def late_copy_dropped(s: World) -> bool:
         r = s.repliers[0]

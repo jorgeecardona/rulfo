@@ -201,22 +201,152 @@ static void test_no_stop_for_a_peer_without_the_bit(void) {
     close_end(&s.a);
 }
 
-static void test_no_stop_without_a_connection_and_none_later(void) {
+/* Whether the bytes of the core are STOPs for exactly `n` ids, in any order. */
+static uint32_t stops_sent(rf_peer *peer, uint32_t *ids) {
+    uint8_t out[1024];
+    size_t size = rf_output(peer, out, sizeof out);
+    CHECK(size % RF_HEADER_SIZE == 0);
+    *ids = 0;
+    for (size_t at = 0; at < size; at += RF_HEADER_SIZE) {
+        rf_header header;
+        CHECK(rf_header_decode(out + at, RF_HEADER_SIZE, 100, &header) == RF_OK);
+        CHECK(header.kind == RF_STOP && header.flags == 0 && header.argument == 0);
+        *ids |= 1u << header.id.bytes[15];
+    }
+    return (uint32_t)(size / RF_HEADER_SIZE);
+}
+
+static void test_a_stop_without_a_connection_goes_on_the_next_one(void) {
     scripted s;
     start(&s, NEW_PEER, 4);
     CHECK(ask(&s, 1, 100, 0) == RF_OK);
     CHECK(ask(&s, 2, 100, 0) == RF_OK);
+    CHECK(ask(&s, 3, 100, 0) == RF_OK);
     rf_disconnected(s.a.peer);
     uint8_t header[RF_HEADER_SIZE];
     memset(header, 0xAA, sizeof header);
     CHECK(rf_stop(s.a.peer, id_of(1), header) == RF_OFFLINE && untouched(header));
+    CHECK(rf_stops_waiting(s.a.peer) == 1);
+    CHECK(rf_next_time(s.a.peer) == 100);
+    /* The request is not open any more. */
+    CHECK(rf_stop(s.a.peer, id_of(1), header) == RF_ERR_UNKNOWN_ID);
+    CHECK(rf_abandon(s.a.peer, id_of(1)) == RF_ERR_UNKNOWN_ID);
     /* During the handshake the other side is not known yet. */
     rf_connected(s.a.peer, 1);
     CHECK(rf_stop(s.a.peer, id_of(2), header) == RF_OFFLINE && untouched(header));
+    rf_poll(s.a.peer, 1, &s.event);
+    CHECK(s.event.kind == RF_EV_NONE && rf_stops_waiting(s.a.peer) == 2);
+
     greet(&s, 2, NEW_PEER);
+    CHECK(rf_next_time(s.a.peer) == 0);
+    CHECK(ask(&s, 1, 100, 2) == RF_ERR_STATE);
+    /* Nothing arrives for a stopped id. */
+    CHECK(feed(&s, RF_REPLY, 0, 1, 0, "", 2) == RF_NEED_MORE && s.event.kind == RF_EV_NONE);
+    CHECK(feed(&s, RF_END, 0, 1, 0, "", 2) == RF_NEED_MORE && s.event.kind == RF_EV_NONE);
+    CHECK(feed(&s, RF_END, RF_END_BUSY, 2, 0, "", 2) == RF_NEED_MORE);
+    CHECK(s.event.kind == RF_EV_NONE);
     rf_poll(s.a.peer, 2, &s.event);
-    CHECK(s.event.kind == RF_EV_NONE); /* nothing is sent again */
+    CHECK(s.event.kind == RF_EV_RESEND && s.event.id.bytes[15] == 3); /* only the open one */
+    rf_poll(s.a.peer, 2, &s.event);
+    CHECK(s.event.kind == RF_EV_NONE);
+    uint32_t ids = 0;
+    CHECK(stops_sent(s.a.peer, &ids) == 2 && ids == (1u << 1 | 1u << 2));
+    CHECK(rf_stops_waiting(s.a.peer) == 0);
+    rf_poll(s.a.peer, 2, &s.event);
+    nothing_to_send(s.a.peer); /* each is sent once */
+    close_end(&s.a);
+}
+
+static void test_a_waiting_stop_ends_at_the_deadline_and_needs_the_bit(void) {
+    scripted s;
+    start(&s, NEW_PEER, 4);
+    CHECK(ask(&s, 1, 100, 0) == RF_OK);
+    CHECK(ask(&s, 2, 200, 0) == RF_OK);
+    rf_disconnected(s.a.peer);
+    uint8_t header[RF_HEADER_SIZE];
+    CHECK(rf_stop(s.a.peer, id_of(1), header) == RF_OFFLINE);
+    CHECK(rf_stop(s.a.peer, id_of(2), header) == RF_OFFLINE);
+    rf_poll(s.a.peer, 100, &s.event);
+    CHECK(s.event.kind == RF_EV_NONE && rf_stops_waiting(s.a.peer) == 1); /* no outcome */
+    greet(&s, 101, OLD_PEER);
+    rf_poll(s.a.peer, 101, &s.event);
+    CHECK(s.event.kind == RF_EV_NONE && rf_stops_waiting(s.a.peer) == 0);
     nothing_to_send(s.a.peer);
+    CHECK(rf_next_time(s.a.peer) == UINT64_MAX);
+    close_end(&s.a);
+}
+
+static void test_a_new_request_takes_the_slot_of_the_nearest_waiting_stop(void) {
+    scripted s;
+    start(&s, NEW_PEER, 4);
+    rf_config config;
+    rf_config_default(&config);
+    close_end(&s.a);
+    config.max_requests = 3;
+    open_end(&s.a, &config);
+    greet(&s, 0, NEW_PEER);
+    CHECK(ask(&s, 1, 300, 0) == RF_OK);
+    CHECK(ask(&s, 2, 200, 0) == RF_OK);
+    CHECK(ask(&s, 3, 100, 0) == RF_OK);
+    rf_disconnected(s.a.peer);
+    uint8_t header[RF_HEADER_SIZE];
+    CHECK(rf_stop(s.a.peer, id_of(1), header) == RF_OFFLINE);
+    CHECK(rf_stop(s.a.peer, id_of(2), header) == RF_OFFLINE);
+    greet(&s, 1, NEW_PEER);
+    /* Before rf_poll: both STOPs wait. The open request 3 is never taken. */
+    CHECK(ask(&s, 4, 100, 1) == RF_OK);
+    CHECK(rf_stops_waiting(s.a.peer) == 1);
+    CHECK(ask(&s, 5, 100, 1) == RF_OK);
+    CHECK(rf_stops_waiting(s.a.peer) == 0);
+    CHECK(ask(&s, 6, 100, 1) == RF_ERR_FULL);
+    close_end(&s.a);
+
+    open_end(&s.a, &config);
+    greet(&s, 0, NEW_PEER);
+    CHECK(ask(&s, 1, 300, 0) == RF_OK);
+    CHECK(ask(&s, 2, 200, 0) == RF_OK);
+    CHECK(ask(&s, 3, 100, 0) == RF_OK);
+    rf_disconnected(s.a.peer);
+    CHECK(rf_stop(s.a.peer, id_of(1), header) == RF_OFFLINE);
+    CHECK(rf_stop(s.a.peer, id_of(2), header) == RF_OFFLINE);
+    greet(&s, 1, NEW_PEER);
+    CHECK(ask(&s, 4, 100, 1) == RF_OK); /* takes the slot of 2: deadline 200 */
+    rf_poll(s.a.peer, 1, &s.event);
+    while (s.event.kind != RF_EV_NONE) {
+        rf_poll(s.a.peer, 1, &s.event);
+    }
+    uint32_t ids = 0;
+    CHECK(stops_sent(s.a.peer, &ids) == 1 && ids == 1u << 1);
+    close_end(&s.a);
+}
+
+static void test_more_waiting_stops_than_the_room_of_the_core(void) {
+    rf_config config;
+    rf_config_default(&config);
+    config.max_out = 2 * RF_HEADER_SIZE + RF_PREFACE_SIZE; /* room for 2 STOPs, not for 3 */
+    config.max_requests = 5;
+    scripted s;
+    open_end(&s.a, &config);
+    greet(&s, 0, NEW_PEER);
+    for (uint8_t n = 1; n <= 5; n++) {
+        CHECK(ask(&s, n, 100, 0) == RF_OK);
+    }
+    rf_disconnected(s.a.peer);
+    uint8_t header[RF_HEADER_SIZE];
+    for (uint8_t n = 1; n <= 5; n++) {
+        CHECK(rf_stop(s.a.peer, id_of(n), header) == RF_OFFLINE);
+    }
+    greet(&s, 1, NEW_PEER);
+    uint32_t all = 0;
+    uint32_t sent = 0;
+    for (int turn = 0; turn < 5 && rf_next_time(s.a.peer) == 0; turn++) {
+        rf_poll(s.a.peer, 1, &s.event);
+        CHECK(s.event.kind == RF_EV_NONE);
+        uint32_t ids = 0;
+        sent += stops_sent(s.a.peer, &ids);
+        all |= ids;
+    }
+    CHECK(sent == 5 && all == 0x3E && rf_stops_waiting(s.a.peer) == 0);
     close_end(&s.a);
 }
 
@@ -427,7 +557,10 @@ int main(void) {
     test_the_preface_has_the_stop_bit();
     test_a_stop_is_written_and_the_wait_is_over();
     test_no_stop_for_a_peer_without_the_bit();
-    test_no_stop_without_a_connection_and_none_later();
+    test_a_stop_without_a_connection_goes_on_the_next_one();
+    test_a_waiting_stop_ends_at_the_deadline_and_needs_the_bit();
+    test_a_new_request_takes_the_slot_of_the_nearest_waiting_stop();
+    test_more_waiting_stops_than_the_room_of_the_core();
     test_a_stop_waits_for_the_bytes_of_the_core();
     test_a_stop_for_a_copy_of_an_earlier_connection();
     test_a_stopped_request_sends_nothing_and_keeps_its_id();

@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.33] - 2026-11-29
+## [0.1.34] - 2026-11-29
 
 ### Added
 
@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A caller that stops waiting while there is no connection now stops the work too: the STOP is
+  sent on the next connection, when that one is before the deadline. Before, the handler ran on.
+  Until then the request keeps one of `max_requests`; a new request that needs the place takes it.
+- In the C core: `rf_stops_waiting`. A `Peer` or `PeerState` with a STOP that waits is not idle.
 - The time a call takes no longer grows with `max_ids`. Each message and each idle step of the
   link check read every id slot before: 16 microseconds with the default, 374 with 65536 ids.
   Both are under 2 now.

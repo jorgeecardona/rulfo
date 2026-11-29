@@ -1,7 +1,8 @@
 ---
 title: "A request that is stopped without a connection runs to its end"
-status: open
+status: done
 area: core
+fixed_in: 0.1.34
 filed: 2026-11-28
 scope: S
 verify: test
@@ -18,3 +19,5 @@ To fix it, the core keeps the ids to stop until their deadline, and gives an eve
 the next connection. That costs one slot for each id, in `max_requests` or in a table of its own.
 
 Do it when a program reconnects often and has handlers that run long.
+
+Fixed in 0.1.34: the core keeps the request and sends the STOP on a later connection.

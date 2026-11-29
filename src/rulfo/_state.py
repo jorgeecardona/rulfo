@@ -230,8 +230,12 @@ class PeerState:
 
     @property
     def idle(self) -> bool:
-        """No open request, kept id or open watch: dropping the object loses nothing."""
-        return not self._open and not self._taken and not self._watches
+        """No open request, kept id, open watch or STOP that waits for a connection.
+
+        Dropping an idle object loses nothing.
+        """
+        held = self._open or self._taken or self._watches
+        return not held and not lib.rf_stops_waiting(self._peer)
 
     @property
     def open_watches(self) -> int:
@@ -384,9 +388,10 @@ class PeerState:
             request_id: The id of the open request.
             stop: Whether to tell the other side, which then cancels the handler (rule 17).
                 Pass true only when no other process sends this id, now or later: a process
-                that hands a request over to another one passes false. The STOP is sent when
-                the connection can be used and the other side accepts it. Otherwise, and with
-                false, nothing is sent and the request may run to its end.
+                that hands a request over to another one passes false. The STOP is sent on the
+                connection that can be used now, or else by ``poll`` on a later one before the
+                deadline. It is sent only to a side that accepts it. Otherwise, and with false,
+                nothing is sent and the request may run to its end.
         """
         ident = _id(request_id)
         if stop:

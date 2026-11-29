@@ -23,7 +23,8 @@ typedef struct {
     uint64_t sent_on;  /* the connection that carried the last copy */
     uint64_t asked_on; /* the connection that RF_EV_RESEND was given for */
     bool used;
-    bool marked; /* the last copy was marked as sent again */
+    bool marked;   /* the last copy was marked as sent again */
+    bool stopping; /* not open any more: its STOP waits for a connection (rule 17) */
 } request;
 
 /* A request this side took as the replier and still remembers. */
@@ -279,13 +280,25 @@ static request *find_request(rf_peer *peer, const rf_id *id) {
     return NULL;
 }
 
+/* The open request `id`: not one that only waits to send its STOP. */
+static request *find_open(rf_peer *peer, const rf_id *id) {
+    request *r = find_request(peer, id);
+    return r != NULL && !r->stopping ? r : NULL;
+}
+
+/* A free slot, or else the waiting STOP with the nearest deadline: it promises nothing. */
 static request *free_request(rf_peer *peer) {
+    request *waiting = NULL;
     for (uint32_t i = 0; i < peer->config.max_requests; i++) {
-        if (!peer->requests[i].used) {
-            return &peer->requests[i];
+        request *r = &peer->requests[i];
+        if (!r->used) {
+            return r;
+        }
+        if (r->stopping && (waiting == NULL || r->deadline < waiting->deadline)) {
+            waiting = r;
         }
     }
-    return NULL;
+    return waiting;
 }
 
 static bool drops_repeats(const rf_peer *peer) {
@@ -304,8 +317,8 @@ rf_status rf_request(rf_peer *peer, rf_id id, rf_bytes key, size_t body_len, uin
         return RF_ERR_EXPIRED;
     }
     request *open = find_request(peer, &id);
-    if (open != NULL &&
-        (open->sent_on == peer->connection || open->deadline != deadline || repeat == 0)) {
+    if (open != NULL && (open->stopping || open->sent_on == peer->connection ||
+                         open->deadline != deadline || repeat == 0)) {
         return RF_ERR_STATE;
     }
     if (repeat != 0 && !drops_repeats(peer)) {
@@ -337,7 +350,7 @@ rf_status rf_request(rf_peer *peer, rf_id id, rf_bytes key, size_t body_len, uin
 }
 
 rf_status rf_abandon(rf_peer *peer, rf_id id) {
-    request *r = find_request(peer, &id);
+    request *r = find_open(peer, &id);
     if (r == NULL) {
         return RF_ERR_UNKNOWN_ID;
     }
@@ -346,12 +359,16 @@ rf_status rf_abandon(rf_peer *peer, rf_id id) {
 }
 
 rf_status rf_stop(rf_peer *peer, rf_id id, uint8_t header[RF_HEADER_SIZE]) {
-    request *r = find_request(peer, &id);
+    request *r = find_open(peer, &id);
     if (r == NULL) {
         return RF_ERR_UNKNOWN_ID;
     }
+    if (peer->link != LINK_READY) {
+        r->stopping = true; /* rf_poll sends it on a later connection */
+        return RF_OFFLINE;
+    }
     /* A STOP goes only to a side that accepts it (rule 17). */
-    if (peer->link != LINK_READY || (peer->capabilities & RF_CAP_STOP) == 0) {
+    if ((peer->capabilities & RF_CAP_STOP) == 0) {
         r->used = false;
         return RF_OFFLINE;
     }
@@ -386,7 +403,7 @@ static rf_status drop(rf_peer *peer, const rf_header *header, size_t len, size_t
 
 static rf_status read_reply(rf_peer *peer, const rf_header *header, const uint8_t *in, size_t len,
                             uint64_t now, size_t *used, rf_event *event) {
-    request *r = find_request(peer, &header->id);
+    request *r = find_open(peer, &header->id);
     /* Past the deadline nothing is delivered: rf_poll reports the outcome. */
     if (r == NULL || now >= r->deadline || header->argument != r->replies) {
         return drop(peer, header, len, used);
@@ -407,7 +424,7 @@ static rf_status read_reply(rf_peer *peer, const rf_header *header, const uint8_
 static rf_status read_end(rf_peer *peer, const rf_header *header, uint64_t now, size_t *used,
                           rf_event *event) {
     *used = RF_HEADER_SIZE;
-    request *r = find_request(peer, &header->id);
+    request *r = find_open(peer, &header->id);
     if (r == NULL || now >= r->deadline) {
         return RF_OK;
     }
@@ -1105,8 +1122,27 @@ static bool to_watch_again(const rf_peer *peer, const watch *w) {
 
 /* Whether an open request waits for RF_EV_RESEND on this connection. */
 static bool to_resend(const rf_peer *peer, const request *r) {
-    return peer->link == LINK_READY && drops_repeats(peer) && r->used &&
+    return peer->link == LINK_READY && drops_repeats(peer) && r->used && !r->stopping &&
            r->sent_on != peer->connection && r->asked_on != peer->connection;
+}
+
+/* Queues the STOPs that waited for this connection. Without room, a later call goes on. */
+static void send_stops(rf_peer *peer) {
+    if (peer->link != LINK_READY) {
+        return;
+    }
+    bool accepts = (peer->capabilities & RF_CAP_STOP) != 0;
+    for (uint32_t i = 0; i < peer->config.max_requests; i++) {
+        request *r = &peer->requests[i];
+        if (!r->used || !r->stopping) {
+            continue;
+        }
+        rf_header frame = {.kind = RF_STOP, .id = r->id};
+        if (accepts && !queue(peer, &frame)) {
+            return;
+        }
+        r->used = false;
+    }
 }
 
 static uint64_t forget_at(const rf_peer *peer, const taken *t) {
@@ -1132,10 +1168,15 @@ void rf_poll(rf_peer *peer, uint64_t now, rf_event *event) {
     for (uint32_t i = 0; i < peer->config.max_requests; i++) {
         request *r = &peer->requests[i];
         if (r->used && now >= r->deadline) {
+            if (r->stopping) {
+                r->used = false; /* the replier cancelled it at the deadline */
+                continue;
+            }
             finish(r, RF_EXPIRED, event);
             return;
         }
     }
+    send_stops(peer);
     for (uint32_t i = 0; i < peer->config.max_requests; i++) {
         request *r = &peer->requests[i];
         if (to_resend(peer, r)) {
@@ -1186,7 +1227,8 @@ uint64_t rf_next_time(const rf_peer *peer) {
     for (uint32_t i = 0; i < peer->config.max_requests; i++) {
         const request *r = &peer->requests[i];
         if (r->used) {
-            next = earlier(next, to_resend(peer, r) ? 0 : r->deadline);
+            bool now = to_resend(peer, r) || (r->stopping && peer->link == LINK_READY);
+            next = earlier(next, now ? 0 : r->deadline);
         }
     }
     if (peer->ids.timed > 0) {
@@ -1201,3 +1243,11 @@ uint64_t rf_next_time(const rf_peer *peer) {
 }
 
 uint16_t rf_capabilities(const rf_peer *peer) { return peer->capabilities; }
+
+uint32_t rf_stops_waiting(const rf_peer *peer) {
+    uint32_t waiting = 0;
+    for (uint32_t i = 0; i < peer->config.max_requests; i++) {
+        waiting += peer->requests[i].used && peer->requests[i].stopping;
+    }
+    return waiting;
+}

@@ -180,8 +180,8 @@ rf_status rf_frame_encode(const rf_frame *frame, uint32_t max_length, uint8_t *o
  * The core keeps no key and no body. A call that fails changes nothing.
  *
  * Frames of the core. rf_connected, rf_input and rf_poll can queue bytes that the core made:
- * the preface, the CLOCK, a PING, a busy END, and the VALUE that refuses a watch. No event and
- * no status says so. After every call of these three, call rf_output until it returns 0 and
+ * the preface, the CLOCK, a PING, a STOP that waited for a connection, a busy END, and the VALUE
+ * that refuses a watch. No event and no status says so. After every call of these three, call rf_output until it returns 0 and
  * give the bytes to the transport, also when the host has nothing of its own to send. A host
  * that takes them only before its next header leaves the other side without its refusal or its
  * PING: a refused watcher then waits for a value for ever. rf_output can be called with any
@@ -348,8 +348,11 @@ rf_status rf_abandon(rf_peer *peer, rf_id id);
  *
  * RF_OK: the wait is over. `header` is a STOP: send it. It is written also when the copy went
  * on an earlier connection: the replier can still run it.
- * RF_OFFLINE: the wait is over, send nothing. There is no connection that can be used, or the
- * other side does not accept STOP (its preface has no RF_CAP_STOP).
+ * RF_OFFLINE: the wait is over, send nothing now. Without a connection that can be used, the
+ * core keeps the id and rf_poll queues the STOP on a later connection, when that one is before
+ * the deadline and its side accepts STOP. The slot is free after that, and rf_request takes it
+ * sooner when it needs one. A side that does not accept STOP (no RF_CAP_STOP in its preface)
+ * gets none.
  * RF_WOULD_BLOCK: the request is still open; take the bytes of rf_output and call again.
  * RF_ERR_UNKNOWN_ID: `id` is not open. */
 rf_status rf_stop(rf_peer *peer, rf_id id, uint8_t header[RF_HEADER_SIZE]);
@@ -455,6 +458,10 @@ void rf_poll(rf_peer *peer, uint64_t now, rf_event *event);
 /* When to call rf_poll next: a time that has passed means now. UINT64_MAX: not until another
  * call changes something. */
 uint64_t rf_next_time(const rf_peer *peer);
+
+/* How many STOPs wait for a connection (see rf_stop). A peer with one is not idle: dropping
+ * it loses the STOP. */
+uint32_t rf_stops_waiting(const rf_peer *peer);
 
 /* The capabilities the other side announced in its preface. 0 before the preface is read, or
  * when there is no connection. */

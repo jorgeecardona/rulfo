@@ -81,6 +81,8 @@ class Rules:
     - ``abandon_drops``: whether it drops every frame that arrives after that.
     - ``sends_stop``: whether it then sends a STOP to each replier that it has a connection to
       and that has no end yet (rule 17). False is a replier without the capability bit.
+    - ``stops_later``: whether a requester that stopped waiting without a connection sends the
+      STOP on the next one. False is rulfo 0.1.31.
     - ``stops_at_takeover``: whether a process that another one replaces sends a STOP on its
       connections before it goes. Rule 17 says that it does not.
     - ``stop_silences``: whether a replier that read a STOP sends nothing more for the id
@@ -127,6 +129,7 @@ class Rules:
     abandons: bool = False
     abandon_drops: bool = True
     sends_stop: bool = True
+    stops_later: bool = True
     stops_at_takeover: bool = False
     stop_silences: bool = True
     forgets_at_stop: bool = False
@@ -211,6 +214,9 @@ class World:
 
     ``abandoned`` means that the requester stopped waiting (rule 15). ``after_abandon`` counts
     the frames that it took after that. It must stay 0.
+
+    ``offline`` means that it had no connection when it stopped waiting. ``stop_waits`` means
+    that its STOP is not sent yet.
     """
 
     repliers: tuple[Replier, ...]
@@ -228,6 +234,8 @@ class World:
     unconnected: bool = False
     abandoned: bool = False
     after_abandon: int = 0
+    offline: bool = False
+    stop_waits: bool = False
 
 
 def _waits(s: World) -> bool:
@@ -320,6 +328,28 @@ def _abandon(rules: Rules) -> Callable[[World], World]:
         return replace(_with_stops(s) if rules.sends_stop else s, abandoned=True)
 
     return apply
+
+
+def _abandon_offline(rules: Rules) -> Callable[[World], World]:
+    """The connections are gone when the requester stops waiting: no STOP can be sent."""
+
+    def apply(s: World) -> World:
+        repliers = tuple(_closed(r, readable=False) for r in s.repliers)
+        return replace(
+            s,
+            repliers=repliers,
+            disconnects=s.disconnects + 1,
+            abandoned=True,
+            offline=True,
+            stop_waits=rules.sends_stop and rules.stops_later,
+        )
+
+    return apply
+
+
+def _stop_later(s: World) -> World:
+    """The next connection can be used: the requester sends the STOPs that waited."""
+    return replace(_with_stops(s), stop_waits=False)
 
 
 def _read_stop(rules: Rules, r: Replier) -> Replier:
@@ -762,6 +792,14 @@ def request_model(rules: Rules | None = None) -> Model[World]:
     if rules.abandons:
         # After it the requester sends nothing for this id: no copy, no retry and no takeover.
         actions.append(Action("abandon", lambda s: s.sent and _waits(s), _abandon(rules)))
+        actions.append(
+            Action(
+                "abandon_offline",
+                lambda s: s.sent and _waits(s) and s.disconnects < rules.disconnects,
+                _abandon_offline(rules),
+            )
+        )
+        actions.append(Action("stop_later", lambda s: s.stop_waits, _stop_later))
     if rules.retry != "never":
         actions.append(Action("retry", lambda s: _may_retry(rules, s), _retry))
     if rules.deadline:
@@ -770,7 +808,10 @@ def request_model(rules: Rules | None = None) -> Model[World]:
                 "deadline",
                 lambda s: s.sent and not s.past_deadline,
                 lambda s: replace(
-                    s, past_deadline=True, outcome=s.outcome or (None if s.abandoned else "expired")
+                    s,
+                    past_deadline=True,
+                    stop_waits=False,
+                    outcome=s.outcome or (None if s.abandoned else "expired"),
                 ),
                 fair="weak",
             )

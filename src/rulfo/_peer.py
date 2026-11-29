@@ -404,7 +404,7 @@ class Peer:
 
     @property
     def idle(self) -> bool:
-        """No open request, open watch, running handler or kept id.
+        """No open request, open watch, running handler, kept id or STOP that waits.
 
         Dropping an idle ``Peer`` loses nothing. A store does not count: the watches of the
         other side last for one connection.

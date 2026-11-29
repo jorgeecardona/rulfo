@@ -167,7 +167,7 @@ happens on the current connection: both sides need `ping` above 0. See the
 - A handler that catches the cancellation and goes on keeps one of `max_running` until it
   returns. Its replies are not sent.
 - No STOP is sent in these cases, and the handler runs to its end or to the deadline:
-    - there is no connection at that moment, or its handshake is not done;
+    - there is no connection at that moment, and none is made before the deadline;
     - the other side runs rulfo 0.1.26 or earlier;
     - the call is `request_copy` without `stop=True`: another process may wait for the same id;
     - the `Peer` is closed with `aclose`.
