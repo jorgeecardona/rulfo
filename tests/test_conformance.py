@@ -15,6 +15,10 @@ same queue as the copies, so the replier reads it in the order it was sent. When
 gives ``StopReceived``, the test calls ``reply`` once more, as a handler that ignores its
 cancellation, and then ``give_up``: nothing may go on the wire.
 
+A requester that stops waiting without a connection gets the next one at once, as the repliers of
+the model do. The STOP that ``PeerState`` sends in that handshake is held back until the model's
+``stop_later``.
+
 Not replayed, because one clock and one ``PeerState`` per replier cannot produce them:
 
 - a copy read from a closed connection;
@@ -67,6 +71,7 @@ class Pair:
     refused: int = 0  # calls of refuse
     outcome: str | None = None
     waiting: bool = False  # after a takeover, until the new requester has a connection
+    held: list[bytes] = field(default_factory=list[bytes])  # a STOP until ``stop_later``
 
 
 class Run:
@@ -139,7 +144,7 @@ class Run:
         pair.requester = PeerState(self.config)
         pair.received, pair.outcome, pair.waiting = 0, None, True
 
-    def apply(self, name: str, before: World, after: World) -> None:
+    def apply(self, name: str, before: World, after: World) -> None:  # noqa: C901 -- one branch each
         """Do on ``PeerState`` what the model action ``name`` did from ``before`` to ``after``."""
         if name == "send":
             for pair in self.pairs:
@@ -155,6 +160,10 @@ class Run:
             self.seen.add("a takeover")
         elif name == "abandon":
             self._abandon(before, after)
+        elif name == "abandon_offline":
+            self._abandon_offline()
+        elif name == "stop_later":
+            self._stop_later(before, after)
         elif name == "deadline":
             self._deadline()
         else:
@@ -190,6 +199,34 @@ class Run:
             assert isinstance(new.inbox[-1], Stop)
             assert len(sent) == 1 and sent[0][4] == STOP
             pair.copies.append(sent[0])
+
+    def _abandon_offline(self) -> None:
+        """The connections end, and then the requester stops waiting."""
+        self.abandoned = True
+        for pair in self.pairs:
+            pair.requester.disconnected()
+            pair.replier.disconnected()
+            pair.copies.clear()
+            pair.frames.clear()
+            pair.requester.abandon(REQUEST_ID, stop=True)
+            assert pair.requester.data_to_send() == b""
+            if not pair.waiting:
+                pair.held = self._join(pair)
+            assert pair.requester.idle
+        self.seen.add("a stop without a connection")
+
+    def _stop_later(self, before: World, after: World) -> None:
+        """Each replier that the model tells now gets the STOP of the new connection."""
+        pairs = zip(self.pairs, before.repliers, after.repliers, strict=True)
+        for pair, old, new in pairs:
+            if len(new.inbox) == len(old.inbox):
+                assert pair.held == []
+                continue
+            assert isinstance(new.inbox[-1], Stop)
+            assert len(pair.held) == 1
+            assert pair.held[0][4] == STOP
+            pair.copies.append(pair.held.pop())
+            self.seen.add("a stop sent later")
 
     def _apply_replier(self, i: int, action: str, before: World, after: World) -> None:
         pair = self.pairs[i]
@@ -408,6 +445,8 @@ STOPPED = {
     "a stop for an id that has ended",
     "a stop for an id that is not known",
     "no outcome for a requester that stopped waiting",
+    "a stop without a connection",
+    "a stop sent later",
 }
 
 
