@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.40] - 2026-11-29
+
+### Added
+
+- The C codec reads and writes the frames of large bodies sent in chunks (`RF_DATA`, `RF_ACK` and
+  their flags). Nothing sends them yet: a peer that gets one closes the connection, as before.
+
 ## [0.1.39] - 2026-11-29
 
 ### Changed

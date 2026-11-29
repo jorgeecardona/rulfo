@@ -184,6 +184,39 @@ static void test_protocol_errors(void) {
     expect_close(bytes, total, RF_ERR_KIND);
 }
 
+/* The frames of chunks: this side announces no capability bit for them. */
+static void test_chunks_are_refused(void) {
+    const struct {
+        rf_header header;
+        rf_status status;
+    } cases[] = {
+        {{.kind = RF_DATA, .body_len = 1}, RF_ERR_KIND},
+        {{.kind = RF_ACK}, RF_ERR_KIND},
+        {{.kind = RF_REQUEST, .flags = RF_REQUEST_CHUNKED, .key_len = 1,
+          .body_len = RF_OFFER_SIZE},
+         RF_ERR_FLAGS},
+        {{.kind = RF_REPLY, .flags = RF_REPLY_CHUNKED, .body_len = RF_OFFER_SIZE}, RF_ERR_FLAGS},
+        {{.kind = RF_END, .flags = RF_END_TOO_LARGE}, RF_ERR_FLAGS},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        uint8_t bytes[128];
+        size_t total = greeting(bytes, 7);
+        CHECK(rf_header_encode(&cases[i].header, RF_DEFAULT_MAX_LENGTH, bytes + total) == RF_OK);
+        rf_config config;
+        rf_config_default(&config);
+        end a;
+        open_end(&a, &config);
+        uint8_t scratch[QUEUE];
+        rf_event event;
+        rf_connected(a.peer, 0);
+        put(&a, bytes, total + RF_HEADER_SIZE);
+        CHECK(step(&a, 0, scratch, &event) == RF_OK && event.kind == RF_EV_READY);
+        CHECK(step(&a, 0, scratch, &event) == cases[i].status);
+        CHECK(event.kind == RF_EV_CLOSE && event.status == cases[i].status);
+        close_end(&a);
+    }
+}
+
 static void test_small_output(void) {
     rf_config config;
     rf_config_default(&config);
@@ -986,6 +1019,7 @@ int main(void) {
     test_every_split_of_the_greeting();
     test_the_handshake_limit();
     test_protocol_errors();
+    test_chunks_are_refused();
     test_small_output();
     test_request_header();
     test_replies_in_order_then_completed();

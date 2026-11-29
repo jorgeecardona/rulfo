@@ -37,6 +37,18 @@ extern "C" {
 #define RF_VALUE_NONE 0x01u    /* the key has no value */
 #define RF_VALUE_REFUSED 0x02u /* the watch is over */
 
+/* Chunks (docs/wire-format.md). The codec reads and writes these frames. rf_peer does not send
+ * them yet, announces no capability bit for them and takes each of them as a protocol error. */
+#define RF_CAP_CHUNKS 0x0010u
+#define RF_REQUEST_CHUNKED 0x02u /* the body is an offer: the whole body follows in DATA */
+#define RF_REPLY_CHUNKED 0x02u   /* the same for a reply */
+#define RF_END_TOO_LARGE 0x04u   /* refused: the offered body is above the limit */
+#define RF_BODY_REPLY 0x01u      /* DATA and ACK: of a reply body, not of the request body */
+/* The body of an offer: the total length and the tag of the body, 8 bytes each. */
+#define RF_OFFER_SIZE 16u
+/* The longest body of one DATA. */
+#define RF_CHUNK_MAX (256u * 1024u)
+
 typedef enum {
     RF_OK = 0,
     RF_NEED_MORE,      /* not an error: call again with more bytes */
@@ -77,7 +89,9 @@ typedef enum {
     RF_STOP = 0x06,
     RF_WATCH = 0x10,
     RF_VALUE = 0x11,
-    RF_UNWATCH = 0x12
+    RF_UNWATCH = 0x12,
+    RF_DATA = 0x13,
+    RF_ACK = 0x14
 } rf_kind;
 
 /* Bytes the caller owns. `ptr` may be NULL when `len` is 0. */
@@ -96,7 +110,8 @@ typedef struct {
     rf_id id;
     /* REQUEST: the deadline, in milliseconds on the requester's clock. REPLY: its number.
      * END: replies sent. CLOCK: the sender's clock in milliseconds. PING: the sender's ping time
-     * in milliseconds. VALUE: the version. STOP, WATCH and UNWATCH: 0. */
+     * in milliseconds. VALUE: the version. STOP, WATCH and UNWATCH: 0. DATA: where its bytes start
+     * in the body. ACK: how many bytes of the body are held, from the first one. */
     uint64_t argument;
     rf_bytes key;
     rf_bytes body;

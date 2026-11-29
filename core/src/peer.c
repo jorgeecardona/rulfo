@@ -709,6 +709,9 @@ rf_status rf_reply(rf_peer *peer, rf_id id, size_t body_len, uint8_t flags,
     if (core_bytes_wait(peer)) {
         return RF_WOULD_BLOCK;
     }
+    if ((flags & ~RF_REPLY_ERROR) != 0) {
+        return RF_ERR_FLAGS;
+    }
     rf_status status = answer_header(peer, RF_REPLY, flags, id, t->replies, body_len, header);
     if (status != RF_OK) {
         return status;
@@ -794,6 +797,9 @@ rf_status rf_reply_again(rf_peer *peer, rf_id id, uint64_t number, size_t body_l
     }
     if (number >= t->replies) {
         return RF_ERR_STATE;
+    }
+    if ((flags & ~RF_REPLY_ERROR) != 0) {
+        return RF_ERR_FLAGS;
     }
     return answer_header(peer, RF_REPLY, flags, id, number, body_len, header);
 }
@@ -1097,6 +1103,17 @@ static void advance_count(rf_peer *peer, uint64_t now) {
     peer->last_now = now;
 }
 
+/* Whether a frame of an older kind has a flag of chunks. */
+static bool of_chunks(const rf_header *header) {
+    if (header->kind == RF_REQUEST) {
+        return (header->flags & RF_REQUEST_CHUNKED) != 0;
+    }
+    if (header->kind == RF_REPLY) {
+        return (header->flags & RF_REPLY_CHUNKED) != 0;
+    }
+    return header->kind == RF_END && header->flags == RF_END_TOO_LARGE;
+}
+
 rf_status rf_input(rf_peer *peer, const uint8_t *in, size_t len, uint64_t now, size_t *used,
                    rf_event *event) {
     *used = 0;
@@ -1134,6 +1151,13 @@ rf_status rf_input(rf_peer *peer, const uint8_t *in, size_t len, uint64_t now, s
     }
     if ((peer->link == LINK_CLOCK) != (header.kind == RF_CLOCK)) {
         return close_link(peer, RF_ERR_HANDSHAKE, event);
+    }
+    /* This side announces no RF_CAP_CHUNKS, so a frame of chunks is a protocol error. */
+    if (header.kind == RF_DATA || header.kind == RF_ACK) {
+        return close_link(peer, RF_ERR_KIND, event);
+    }
+    if (of_chunks(&header)) {
+        return close_link(peer, RF_ERR_FLAGS, event);
     }
     if (header.kind == RF_CLOCK) {
         peer->their_clock = header.argument;

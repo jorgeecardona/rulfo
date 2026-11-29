@@ -85,17 +85,24 @@ static rf_status check_header(const rf_header *header) {
     size_t body_len = header->body_len;
     switch (header->kind) {
     case RF_REQUEST:
-        if ((flags & ~RF_REQUEST_REPEAT) != 0) {
+        if ((flags & ~(RF_REQUEST_REPEAT | RF_REQUEST_CHUNKED)) != 0) {
             return RF_ERR_FLAGS;
         }
-        return key_len == 0 ? RF_ERR_KEY : RF_OK;
+        if (key_len == 0) {
+            return RF_ERR_KEY;
+        }
+        return (flags & RF_REQUEST_CHUNKED) != 0 && body_len != RF_OFFER_SIZE ? RF_ERR_BODY : RF_OK;
     case RF_REPLY:
-        if ((flags & ~RF_REPLY_ERROR) != 0) {
+        if ((flags & ~(RF_REPLY_ERROR | RF_REPLY_CHUNKED)) != 0) {
             return RF_ERR_FLAGS;
         }
-        return key_len != 0 ? RF_ERR_KEY : RF_OK;
+        if (key_len != 0) {
+            return RF_ERR_KEY;
+        }
+        return (flags & RF_REPLY_CHUNKED) != 0 && body_len != RF_OFFER_SIZE ? RF_ERR_BODY : RF_OK;
     case RF_END:
-        if (flags != 0 && flags != RF_END_NO_HANDLER && flags != RF_END_BUSY) {
+        if (flags != 0 && flags != RF_END_NO_HANDLER && flags != RF_END_BUSY &&
+            flags != RF_END_TOO_LARGE) {
             return RF_ERR_FLAGS;
         }
         if (key_len != 0) {
@@ -174,6 +181,22 @@ static rf_status check_header(const rf_header *header) {
             return RF_ERR_BODY;
         }
         return header->argument != 0 ? RF_ERR_ARGUMENT : RF_OK;
+    case RF_DATA:
+        if ((flags & ~RF_BODY_REPLY) != 0) {
+            return RF_ERR_FLAGS;
+        }
+        if (key_len != 0) {
+            return RF_ERR_KEY;
+        }
+        return body_len == 0 || body_len > RF_CHUNK_MAX ? RF_ERR_BODY : RF_OK;
+    case RF_ACK:
+        if ((flags & ~RF_BODY_REPLY) != 0) {
+            return RF_ERR_FLAGS;
+        }
+        if (key_len != 0) {
+            return RF_ERR_KEY;
+        }
+        return body_len != 0 ? RF_ERR_BODY : RF_OK;
     default:
         return RF_ERR_KIND;
     }

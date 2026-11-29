@@ -134,16 +134,19 @@ static void test_header_rules(void) {
         {RF_REQUEST, 0, 1, 9, RF_OK},
         {RF_REQUEST, 0, 0, 0, RF_ERR_KEY},
         {RF_REQUEST, RF_REQUEST_REPEAT, 1, 9, RF_OK},
-        {RF_REQUEST, 0x02, 1, 9, RF_ERR_FLAGS},
+        {RF_REQUEST, 0x04, 1, 9, RF_ERR_FLAGS},
         {RF_REPLY, 0, 0, 9, RF_OK},
         {RF_REPLY, RF_REPLY_ERROR, 0, 9, RF_OK},
-        {RF_REPLY, 0x02, 0, 0, RF_ERR_FLAGS},
+        {RF_REPLY, 0x04, 0, 0, RF_ERR_FLAGS},
         {RF_REPLY, 0, 1, 0, RF_ERR_KEY},
         {RF_END, 0, 0, 9, RF_OK},
         {RF_END, RF_END_NO_HANDLER, 0, 0, RF_OK},
         {RF_END, RF_END_BUSY, 0, 0, RF_OK},
         {RF_END, RF_END_NO_HANDLER | RF_END_BUSY, 0, 0, RF_ERR_FLAGS},
-        {RF_END, 0x04, 0, 0, RF_ERR_FLAGS},
+        {RF_END, RF_END_TOO_LARGE, 0, 0, RF_OK},
+        {RF_END, RF_END_TOO_LARGE, 0, 1, RF_ERR_ARGUMENT},
+        {RF_END, RF_END_TOO_LARGE | RF_END_BUSY, 0, 0, RF_ERR_FLAGS},
+        {RF_END, 0x08, 0, 0, RF_ERR_FLAGS},
         {RF_END, 0x80, 0, 0, RF_ERR_FLAGS},
         {RF_END, RF_END_NO_HANDLER, 0, 1, RF_ERR_ARGUMENT},
         {RF_END, RF_END_BUSY, 0, 1, RF_ERR_ARGUMENT},
@@ -180,7 +183,11 @@ static void test_header_rules(void) {
         {RF_STOP, 0, 0, 1, RF_ERR_ARGUMENT},
         {0x07, 0, 0, 0, RF_ERR_KIND},
         {0x0F, 0, 0, 0, RF_ERR_KIND},
-        {0x13, 0, 0, 0, RF_ERR_KIND}, /* reserved */
+        {RF_ACK, 0, 0, 9, RF_OK},
+        {RF_ACK, RF_BODY_REPLY, 0, 0, RF_OK},
+        {RF_ACK, 0x02, 0, 0, RF_ERR_FLAGS},
+        {RF_ACK, 0, 1, 0, RF_ERR_KEY},
+        {0x15, 0, 0, 0, RF_ERR_KIND}, /* reserved */
         {0xFF, 0, 0, 0, RF_ERR_KIND},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
@@ -190,6 +197,36 @@ static void test_header_rules(void) {
               cases[i].status);
     }
     CHECK(decode_header(RF_REQUEST, 0, 1, 2, 0) == RF_ERR_KEY_LENGTH);
+}
+
+static rf_status chunk_header(uint8_t kind, uint8_t flags, size_t key_len, size_t body_len) {
+    uint8_t out[RF_HEADER_SIZE];
+    rf_header header = {.kind = kind, .flags = flags, .key_len = key_len, .body_len = body_len};
+    rf_status encoded = rf_header_encode(&header, MAX, out);
+    if (encoded == RF_OK) {
+        rf_header read;
+        CHECK(rf_header_decode(out, sizeof out, MAX, &read) == RF_OK);
+        CHECK(read.kind == kind && read.flags == flags && read.body_len == body_len);
+    }
+    return encoded;
+}
+
+static void test_bodies_of_chunks(void) {
+    CHECK(chunk_header(RF_REQUEST, RF_REQUEST_CHUNKED, 1, RF_OFFER_SIZE) == RF_OK);
+    CHECK(chunk_header(RF_REQUEST, RF_REQUEST_CHUNKED | RF_REQUEST_REPEAT, 1, RF_OFFER_SIZE) ==
+          RF_OK);
+    CHECK(chunk_header(RF_REQUEST, RF_REQUEST_CHUNKED, 1, RF_OFFER_SIZE - 1) == RF_ERR_BODY);
+    CHECK(chunk_header(RF_REQUEST, RF_REQUEST_CHUNKED, 1, RF_OFFER_SIZE + 1) == RF_ERR_BODY);
+    CHECK(chunk_header(RF_REPLY, RF_REPLY_CHUNKED, 0, RF_OFFER_SIZE) == RF_OK);
+    CHECK(chunk_header(RF_REPLY, RF_REPLY_CHUNKED | RF_REPLY_ERROR, 0, RF_OFFER_SIZE) == RF_OK);
+    CHECK(chunk_header(RF_REPLY, RF_REPLY_CHUNKED, 0, 0) == RF_ERR_BODY);
+    CHECK(chunk_header(RF_DATA, 0, 0, 1) == RF_OK);
+    CHECK(chunk_header(RF_DATA, RF_BODY_REPLY, 0, RF_CHUNK_MAX) == RF_OK);
+    CHECK(chunk_header(RF_DATA, 0, 0, 0) == RF_ERR_BODY);
+    CHECK(chunk_header(RF_DATA, 0, 0, RF_CHUNK_MAX + 1) == RF_ERR_BODY);
+    CHECK(chunk_header(RF_DATA, 0x02, 0, 1) == RF_ERR_FLAGS);
+    CHECK(chunk_header(RF_DATA, 0, 1, 1) == RF_ERR_KEY);
+    CHECK(chunk_header(RF_ACK, 0, 0, 1) == RF_ERR_BODY);
 }
 
 static void test_clock_has_a_zero_id_and_no_body(void) {
@@ -522,6 +559,7 @@ int main(void) {
     test_every_prefix_needs_more();
     test_two_frames_in_one_buffer();
     test_header_rules();
+    test_bodies_of_chunks();
     test_clock_has_a_zero_id_and_no_body();
     test_ping();
     test_header_alone();
