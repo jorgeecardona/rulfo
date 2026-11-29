@@ -2,7 +2,8 @@
 
 This page says what each model proves and what it does not. The models are in `models/`, written
 with [musil](https://pypi.org/project/musil/). The rules they check are in
-[Operations](operations.md).
+[Operations](operations.md). The [chunks](#chunks) and [network](#network) models are designs:
+rulfo does not do what they describe yet, and their rules are on this page.
 
 ## request
 
@@ -433,4 +434,90 @@ the worker that ran the task with the rules. It does not replay runs of the mode
   [request model](#request) checks these for each connection.
 - Calls that run at the same time, and whose turn it is.
 - A worker that is offered the same task under two names.
+
+## chunks
+
+The model is `models/chunks.py`: a large body sent in chunks, which goes on after a reconnect.
+Not built.
+
+### Run it
+
+```bash
+uv run python models/chunks.py
+```
+
+```bash
+uv run pytest -q tests/test_chunks_model.py
+```
+
+### Rules
+
+1. C1. On each connection the sender first offers the body.
+2. C2. The receiver answers the offer, and each chunk, with the number of chunks that it has, from
+   the first one without a gap.
+3. C3. The sender sends no chunk on a connection before it read that number. It goes on from there.
+4. C4. The receiver keeps its chunks when a connection ends.
+5. C5. The receiver keeps the fact that it gave the body to its program, and gives it once.
+6. C6. At most a window of chunks is sent beyond the last number that the sender read.
+
+### What it checks
+
+The model has one body of 1 to 4 chunks, up to 3 cuts and up to 2 restarts of the receiver. A cut
+loses what is on the way, in both directions.
+
+| Property | Statement | Fails without |
+|---|---|---|
+| No gap | Each chunk that arrives is the one that the receiver needs next. | C3, not reading an old connection |
+| Goes on | Without a restart, no chunk that the sender knows had arrived is sent again. | C4 |
+| Given once | The program gets the body once, and once more after each restart at most. | C5 |
+| Window | At most a window of chunks is on the way. | |
+| Arrives | The program gets the body when cuts and restarts stop. | |
+
+### What it does not prove
+
+- Deadlines, and how long the receiver keeps chunks and the fact of C5.
+- The sender keeps the whole body: a restarted receiver needs it from the first chunk.
+- That a PING waits for one chunk at most. That is about the order of frames in the send buffer.
+- Bytes, a size that changes, two bodies at a time, and any code.
+
+## network
+
+The model is `models/network.py`: the newest value of a key over a connection that loses, reorders
+and repeats messages, such as UDP. Not built.
+
+### Run it
+
+```bash
+uv run python models/network.py
+```
+
+```bash
+uv run pytest -q tests/test_network_model.py
+```
+
+### Rules
+
+1. N1. The watcher takes a version only when it is higher than the one it has. It answers each
+   message with the version that it has.
+2. N2. The holder sends its newest version again until the watcher answered with it.
+
+### What it checks
+
+The network is `musil.channels`: any message in flight can arrive next, can be lost, and can arrive
+more than once. The holder changes the value 1 to 3 times.
+
+| Property | Statement | Fails without |
+|---|---|---|
+| Never goes back | The watcher's version never gets lower. | N1 |
+| Answers are true | The holder never believes that the watcher has a version that it does not have. | |
+| Arrives | The watcher ends with the last version. | N2 |
+
+"Arrives" holds when a message that is sent again and again arrives at some point. On a network
+that loses every message nothing arrives.
+
+### What it does not prove
+
+- Real time: how often the holder sends again, and how much traffic that is.
+- A network that changes bytes, and anyone who sends false messages.
+- A restart, a new connection, more than one key or watcher, and a value above one datagram.
 
