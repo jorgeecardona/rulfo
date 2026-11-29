@@ -74,8 +74,8 @@ A `Peer` allocates memory for `max_ids` ids when it is made. Measured on Linux x
 
 | `max_ids` | Memory for each client |
 |---|---|
-| 4096 (default) | about 238 KB |
-| 256 | about 23 KB |
+| 4096 (default) | about 290 KB |
+| 256 | about 28 KB |
 
 A server with a store adds 2 KB for each client: 32 bytes for each of `max_watched` (64).
 

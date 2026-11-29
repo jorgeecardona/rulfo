@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.32] - 2026-11-29
+
+### Changed
+
+- The time a call takes no longer grows with `max_ids`. Each message and each idle step of the
+  link check read every id slot before: 16 microseconds with the default, 374 with 65536 ids.
+  Both are under 2 now.
+- A `Peer` uses 48 KB more memory with the default `max_ids` (about 290 KB in total).
+- `max_ids` above 2^30 is refused.
+- In the C core, `RF_EV_FORGOT` comes in the order of the deadlines.
+
 ## [0.1.31] - 2026-11-29
 
 ### Added

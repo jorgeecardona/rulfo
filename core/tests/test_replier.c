@@ -1,6 +1,8 @@
 /* The replier side of rf_peer, and two peers that talk. */
 #include "wire.h"
 
+#include <stdbool.h>
+
 /* The test sends each copy as a requester with the clock `clock` at the handshake. */
 typedef struct {
     end b;
@@ -461,7 +463,135 @@ static void test_ids_fill_up_until_the_keep_time(void) {
     close_end(&r.b);
 }
 
+/* What the replier must remember, kept in the simplest way. */
+typedef struct {
+    bool known;
+    bool ended;
+    uint64_t deadline;
+} expected;
+
+#define POOL 24
+
+/* A deterministic generator (xorshift), so a failure repeats. */
+static uint32_t draw(uint64_t *seed, uint32_t below) {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    return (uint32_t)(*seed % below);
+}
+
+/* Random copies, ends, refusals and polls on a small store: probes collide, wrap around the end
+ * of the table and are removed from the middle of a run, and ids end in any order. */
+static void test_the_index_of_the_ids_follows_a_model(uint32_t capacity, uint64_t seed) {
+    rf_config config;
+    rf_config_default(&config);
+    config.max_ids = capacity;
+    config.keep_ms = config.handshake_ms;
+    replier r;
+    start_with(&r, &config);
+    expected want[POOL] = {{0}};
+    uint32_t held = 0;
+    uint64_t now = 1;
+    uint8_t h[RF_HEADER_SIZE];
+    for (int turn = 0; turn < 4000; turn++) {
+        uint8_t n = (uint8_t)draw(&seed, POOL);
+        switch (draw(&seed, 5)) {
+        case 0: { /* a copy */
+            uint64_t deadline = now + 1 + draw(&seed, 20000);
+            rf_status status = copy(&r, n, deadline, 0, now);
+            if (!want[n].known && held < capacity) {
+                CHECK(status == RF_OK && r.event.kind == RF_EV_REQUEST);
+                want[n] = (expected){.known = true, .deadline = deadline};
+                held++;
+            } else {
+                CHECK(status == RF_NEED_MORE && r.event.kind == RF_EV_NONE);
+                if (want[n].known) {
+                    uint8_t out[64];
+                    CHECK(rf_output(r.b.peer, out, sizeof out) == 0);
+                } else {
+                    expect_busy(&r, n);
+                }
+            }
+            break;
+        }
+        case 1: { /* an end */
+            rf_status status = rf_end(r.b.peer, id_of(n), h);
+            if (!want[n].known) {
+                CHECK(status == RF_ERR_UNKNOWN_ID);
+            } else if (want[n].ended) {
+                CHECK(status == RF_ERR_STATE);
+            } else {
+                CHECK(status == RF_OK);
+                want[n].ended = true;
+            }
+            break;
+        }
+        case 2: { /* a refusal, which frees the slot at once */
+            rf_status status = rf_refuse(r.b.peer, id_of(n), RF_END_BUSY, h);
+            if (!want[n].known) {
+                CHECK(status == RF_ERR_UNKNOWN_ID);
+            } else if (want[n].ended) {
+                CHECK(status == RF_ERR_STATE);
+            } else {
+                CHECK(status == RF_OK);
+                want[n] = (expected){0};
+                held--;
+            }
+            break;
+        }
+        default: { /* time passes: each id that is due is forgotten, the earliest first */
+            now += draw(&seed, 3000);
+            uint64_t last = 0;
+            for (rf_poll(r.b.peer, now, &r.event); r.event.kind == RF_EV_FORGOT;
+                 rf_poll(r.b.peer, now, &r.event)) {
+                uint8_t gone = r.event.id.bytes[15];
+                CHECK(gone < POOL && want[gone].known && want[gone].ended);
+                CHECK(want[gone].deadline >= last);
+                CHECK(want[gone].deadline + config.keep_ms <= now);
+                last = want[gone].deadline;
+                want[gone] = (expected){0};
+                held--;
+            }
+            CHECK(r.event.kind == RF_EV_NONE);
+            uint64_t next = UINT64_MAX;
+            for (int i = 0; i < POOL; i++) {
+                if (want[i].known && want[i].ended) {
+                    CHECK(want[i].deadline + config.keep_ms > now);
+                    if (want[i].deadline + config.keep_ms < next) {
+                        next = want[i].deadline + config.keep_ms;
+                    }
+                }
+            }
+            CHECK(rf_next_time(r.b.peer) == next);
+            break;
+        }
+        }
+    }
+    close_end(&r.b);
+}
+
+static void test_no_ids_and_too_many_ids(void) {
+    rf_config config;
+    rf_config_default(&config);
+    config.max_ids = 0;
+    replier r;
+    start_with(&r, &config);
+    uint8_t h[RF_HEADER_SIZE];
+    CHECK(copy(&r, 1, 100, 0, 1) == RF_NEED_MORE);
+    expect_busy(&r, 1);
+    CHECK(rf_end(r.b.peer, id_of(1), h) == RF_ERR_UNKNOWN_ID);
+    close_end(&r.b);
+    config.max_ids = (UINT32_C(1) << 30) + 1;
+    CHECK(rf_peer_size(&config) == 0);
+}
+
 int main(void) {
+    for (uint32_t capacity = 1; capacity <= 9; capacity++) {
+        for (uint64_t seed = 1; seed <= 4; seed++) {
+            test_the_index_of_the_ids_follows_a_model(capacity, seed * 0x2545F4914F6CDD1D);
+        }
+    }
+    test_no_ids_and_too_many_ids();
     test_replies_are_numbered_and_the_end_counts_them();
     test_a_known_id_never_runs_again();
     test_replies_without_a_connection_are_counted();

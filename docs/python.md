@@ -213,7 +213,7 @@ A request whose replies are not stored ends `expired` if a reconnect loses one o
 - Unsent bytes: a connection whose other side stops reading ends with `rulfo.Overloaded`. The
   limit is four times `send_buffer`, plus `max_length`, `replay_bytes`, the open requests and,
   with a store, one value: 36 MiB and more with the defaults.
-- Each `Peer` allocates about 238 KB with the default `max_ids`. A side that only sends requests
+- Each `Peer` allocates about 290 KB with the default `max_ids`. A side that only sends requests
   can set `max_ids=1`.
 - [`latest`](latest.md#limits-and-memory): a holder keeps its store, and a watcher one value for
   each `Watch`.

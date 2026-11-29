@@ -6,6 +6,7 @@
 
 #define PREFACE_AND_CLOCK (RF_PREFACE_SIZE + RF_HEADER_SIZE)
 #define PREFACE_CLOCK_PING (RF_PREFACE_SIZE + RF_HEADER_SIZE + RF_HEADER_SIZE)
+#define MOST_IDS (UINT32_C(1) << 30) /* the hash table of the ids is indexed by a uint32_t */
 
 typedef enum {
     LINK_DOWN,    /* no connection, or one that a protocol error ended */
@@ -32,11 +33,22 @@ typedef struct {
     uint64_t replies;    /* sent so far, and the number of the next one */
     uint64_t brought_on; /* the connection that brought that copy */
     uint64_t repeated_on; /* the connection that RF_EV_REPEAT was given for */
-    bool used;
+    uint32_t next_free;   /* of a free slot: the next free one plus 1, or 0 */
     bool ended;
     bool marked;  /* that copy was marked as sent again */
     bool stopped; /* a STOP was read: nothing more is sent for this id (rule 18) */
 } taken;
+
+/* The ids kept as the replier. A slot is free, or in `table`. */
+typedef struct {
+    taken *slots;    /* `capacity` of them */
+    uint32_t *table; /* `mask` + 1 entries, at least twice the slots: a slot plus 1, or 0 */
+    uint32_t *times; /* the slots of the ended ids, a binary heap: the earliest deadline first */
+    uint32_t capacity;
+    uint32_t mask;
+    uint32_t free;  /* the first free slot plus 1, or 0 */
+    uint32_t timed; /* entries of `times` */
+} id_store;
 
 /* A watch this side opened. It outlives a connection. */
 typedef struct {
@@ -59,7 +71,7 @@ typedef struct {
 struct rf_peer {
     rf_config config;
     request *requests; /* config.max_requests slots */
-    taken *ids;        /* config.max_ids slots */
+    id_store ids;      /* of config.max_ids slots */
     watch *watches;    /* config.max_watches slots */
     watched *held;     /* config.max_watched slots, emptied when a connection starts or ends */
     uint64_t connection; /* counts calls of rf_connected, the first is 1 */
@@ -88,6 +100,18 @@ static uint64_t add(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64
 
 static uint64_t since(uint64_t now, uint64_t then) { return now > then ? now - then : 0; }
 
+/* The entries of the hash table: a power of two, at least twice `capacity`. 0 without ids. */
+static uint64_t table_entries(uint32_t capacity) {
+    if (capacity == 0) {
+        return 0;
+    }
+    uint64_t entries = 2;
+    while (entries < 2 * (uint64_t)capacity) {
+        entries *= 2;
+    }
+    return entries;
+}
+
 void rf_config_default(rf_config *config) {
     *config = (rf_config){.max_length = RF_DEFAULT_MAX_LENGTH,
                           .max_out = 1024,
@@ -112,11 +136,15 @@ size_t rf_peer_size(const rf_config *config) {
     if (config->ping_ms > 0 && config->silent_ms == 0) {
         return 0;
     }
+    if (config->max_ids > MOST_IDS) {
+        return 0;
+    }
     uint64_t size = sizeof(struct rf_peer);
     size += (uint64_t)config->max_requests * sizeof(request);
     size += (uint64_t)config->max_ids * sizeof(taken);
     size += (uint64_t)config->max_watches * sizeof(watch);
     size += (uint64_t)config->max_watched * sizeof(watched);
+    size += (table_entries(config->max_ids) + config->max_ids) * sizeof(uint32_t);
     size += config->max_out;
 #if SIZE_MAX <= UINT32_MAX
     if (size > SIZE_MAX) {
@@ -141,11 +169,14 @@ rf_status rf_peer_init(void *memory, size_t len, const rf_config *config, rf_pee
     for (uint32_t i = 0; i < config->max_requests; i++) {
         made->requests[i] = (request){.used = false};
     }
-    made->ids = (taken *)(void *)(made->requests + config->max_requests);
+    id_store *ids = &made->ids;
+    ids->slots = (taken *)(void *)(made->requests + config->max_requests);
+    ids->capacity = config->max_ids;
     for (uint32_t i = 0; i < config->max_ids; i++) {
-        made->ids[i] = (taken){.used = false};
+        ids->slots[i] = (taken){.next_free = i + 1 < config->max_ids ? i + 2 : 0};
     }
-    made->watches = (watch *)(void *)(made->ids + config->max_ids);
+    ids->free = config->max_ids > 0 ? 1 : 0;
+    made->watches = (watch *)(void *)(ids->slots + config->max_ids);
     for (uint32_t i = 0; i < config->max_watches; i++) {
         made->watches[i] = (watch){.used = false};
     }
@@ -153,7 +184,14 @@ rf_status rf_peer_init(void *memory, size_t len, const rf_config *config, rf_pee
     for (uint32_t i = 0; i < config->max_watched; i++) {
         made->held[i] = (watched){.used = false};
     }
-    made->out = (uint8_t *)(made->held + config->max_watched);
+    uint32_t entries = (uint32_t)table_entries(config->max_ids);
+    ids->table = (uint32_t *)(void *)(made->held + config->max_watched);
+    for (uint32_t i = 0; i < entries; i++) {
+        ids->table[i] = 0;
+    }
+    ids->mask = entries > 0 ? entries - 1 : 0;
+    ids->times = ids->table + entries;
+    made->out = (uint8_t *)(ids->times + config->max_ids);
     *peer = made;
     return RF_OK;
 }
@@ -385,23 +423,104 @@ static rf_status read_end(rf_peer *peer, const rf_header *header, uint64_t now, 
     return RF_OK;
 }
 
+/* Where the probe for `id` starts. All 16 bytes count, so ids that are a counter spread too. */
+static uint32_t home_of(const id_store *ids, const rf_id *id) {
+    uint64_t low = 0;
+    uint64_t high = 0;
+    memcpy(&low, id->bytes, sizeof low);
+    memcpy(&high, id->bytes + sizeof low, sizeof high);
+    uint64_t mixed = (low ^ (high * UINT64_C(0x9E3779B97F4A7C15))) * UINT64_C(0xC2B2AE3D27D4EB4F);
+    return (uint32_t)(mixed >> 32) & ids->mask;
+}
+
 static taken *find_taken(rf_peer *peer, const rf_id *id) {
-    for (uint32_t i = 0; i < peer->config.max_ids; i++) {
-        taken *t = &peer->ids[i];
-        if (t->used && memcmp(t->id.bytes, id->bytes, sizeof id->bytes) == 0) {
+    const id_store *ids = &peer->ids;
+    if (ids->capacity == 0) {
+        return NULL;
+    }
+    /* The table is at most half full, so an empty entry ends every probe. */
+    for (uint32_t i = home_of(ids, id); ids->table[i] != 0; i = (i + 1) & ids->mask) {
+        taken *t = &ids->slots[ids->table[i] - 1];
+        if (memcmp(t->id.bytes, id->bytes, sizeof id->bytes) == 0) {
             return t;
         }
     }
     return NULL;
 }
 
-static taken *free_taken(rf_peer *peer) {
-    for (uint32_t i = 0; i < peer->config.max_ids; i++) {
-        if (!peer->ids[i].used) {
-            return &peer->ids[i];
+/* Keeps `value`, whose id is not known, in a free slot: `ids->free` is not 0. */
+static void keep_id(id_store *ids, const taken *value) {
+    uint32_t number = ids->free - 1;
+    taken *slot = &ids->slots[number];
+    ids->free = slot->next_free;
+    *slot = *value;
+    uint32_t i = home_of(ids, &slot->id);
+    while (ids->table[i] != 0) {
+        i = (i + 1) & ids->mask;
+    }
+    ids->table[i] = number + 1;
+}
+
+/* Frees the slot of `t`. It must not be in `times`. */
+static void free_id(id_store *ids, taken *t) {
+    uint32_t number = (uint32_t)(t - ids->slots);
+    uint32_t hole = home_of(ids, &t->id);
+    while (ids->table[hole] != number + 1) {
+        hole = (hole + 1) & ids->mask;
+    }
+    /* Each later entry of the run moves back into the hole, unless its home is after it. */
+    for (uint32_t i = (hole + 1) & ids->mask; ids->table[i] != 0; i = (i + 1) & ids->mask) {
+        uint32_t home = home_of(ids, &ids->slots[ids->table[i] - 1].id);
+        if (((i - home) & ids->mask) >= ((i - hole) & ids->mask)) {
+            ids->table[hole] = ids->table[i];
+            hole = i;
         }
     }
-    return NULL;
+    ids->table[hole] = 0;
+    t->next_free = ids->free;
+    ids->free = number + 1;
+}
+
+static bool before(const id_store *ids, uint32_t a, uint32_t b) {
+    return ids->slots[a].deadline < ids->slots[b].deadline;
+}
+
+/* Ends `t`: from now on it has a time at which it is forgotten. */
+static void end_id(id_store *ids, taken *t) {
+    t->ended = true;
+    uint32_t number = (uint32_t)(t - ids->slots);
+    uint32_t at = ids->timed++;
+    while (at > 0 && before(ids, number, ids->times[(at - 1) / 2])) {
+        ids->times[at] = ids->times[(at - 1) / 2];
+        at = (at - 1) / 2;
+    }
+    ids->times[at] = number;
+}
+
+/* Forgets the ended id with the earliest deadline: `ids->timed` is not 0. */
+static void forget_first(id_store *ids) {
+    taken *first = &ids->slots[ids->times[0]];
+    uint32_t last = ids->times[--ids->timed];
+    uint32_t at = 0;
+    for (;;) {
+        /* `timed` is at most MOST_IDS, so the number of a child fits. */
+        uint32_t child = 2 * at + 1;
+        if (child >= ids->timed) {
+            break;
+        }
+        if (child + 1 < ids->timed && before(ids, ids->times[child + 1], ids->times[child])) {
+            child++;
+        }
+        if (!before(ids, ids->times[child], last)) {
+            break;
+        }
+        ids->times[at] = ids->times[child];
+        at = child;
+    }
+    if (ids->timed > 0) {
+        ids->times[at] = last;
+    }
+    free_id(ids, first);
 }
 
 /* The deadline of a request on our clock (docs/wire-format.md, clocks and deadlines). */
@@ -440,8 +559,7 @@ static rf_status read_request(rf_peer *peer, const rf_header *header, const uint
         }
         return drop(peer, header, len, used);
     }
-    taken *slot = free_taken(peer);
-    if (slot == NULL || deadline - now > peer->config.max_deadline_ms) {
+    if (peer->ids.free == 0 || deadline - now > peer->config.max_deadline_ms) {
         /* A copy marked as sent again is never refused (rule 11). */
         rf_header busy = {.kind = RF_END, .flags = RF_END_BUSY, .id = header->id};
         if (!marked && !queue(peer, &busy)) {
@@ -453,11 +571,11 @@ static rf_status read_request(rf_peer *peer, const rf_header *header, const uint
     if (len < total) {
         return RF_NEED_MORE;
     }
-    *slot = (taken){.id = header->id,
-                    .deadline = deadline,
-                    .brought_on = peer->connection,
-                    .used = true,
-                    .marked = marked};
+    taken made = {.id = header->id,
+                  .deadline = deadline,
+                  .brought_on = peer->connection,
+                  .marked = marked};
+    keep_id(&peer->ids, &made);
     event->kind = RF_EV_REQUEST;
     event->id = header->id;
     event->flags = header->flags;
@@ -530,7 +648,7 @@ rf_status rf_end(rf_peer *peer, rf_id id, uint8_t header[RF_HEADER_SIZE]) {
         return RF_ERR_STATE;
     }
     if (t->stopped) {
-        t->ended = true;
+        end_id(&peer->ids, t);
         return RF_DROPPED;
     }
     if (core_bytes_wait(peer)) {
@@ -540,7 +658,7 @@ rf_status rf_end(rf_peer *peer, rf_id id, uint8_t header[RF_HEADER_SIZE]) {
     if (status != RF_OK) {
         return status;
     }
-    t->ended = true;
+    end_id(&peer->ids, t);
     return peer->link == LINK_READY ? RF_OK : RF_OFFLINE;
 }
 
@@ -557,11 +675,11 @@ rf_status rf_refuse(rf_peer *peer, rf_id id, uint8_t end_flag, uint8_t header[RF
     }
     if (t->stopped) {
         /* Rule 18: nothing is sent and the id is kept, so a later copy does not run. */
-        t->ended = true;
+        end_id(&peer->ids, t);
         return RF_DROPPED;
     }
     if (t->marked || t->brought_on != peer->connection || peer->link != LINK_READY) {
-        t->used = false;
+        free_id(&peer->ids, t);
         return RF_DROPPED;
     }
     if (peer->out_len > 0) {
@@ -569,7 +687,7 @@ rf_status rf_refuse(rf_peer *peer, rf_id id, uint8_t end_flag, uint8_t header[RF
     }
     rf_status status = answer_header(peer, RF_END, end_flag, id, 0, 0, header);
     if (status == RF_OK) {
-        t->used = false;
+        free_id(&peer->ids, t);
     }
     return status;
 }
@@ -1037,13 +1155,13 @@ void rf_poll(rf_peer *peer, uint64_t now, rf_event *event) {
             return;
         }
     }
-    for (uint32_t i = 0; i < peer->config.max_ids; i++) {
-        taken *t = &peer->ids[i];
-        /* A handler that never ends keeps its id (rule 7). */
-        if (t->used && t->ended && now >= forget_at(peer, t)) {
-            t->used = false;
+    /* Only ended ids are in the heap: a handler that never ends keeps its id (rule 7). */
+    if (peer->ids.timed > 0) {
+        const taken *first = &peer->ids.slots[peer->ids.times[0]];
+        if (now >= forget_at(peer, first)) {
             event->kind = RF_EV_FORGOT;
-            event->id = t->id;
+            event->id = first->id;
+            forget_first(&peer->ids);
             return;
         }
     }
@@ -1071,11 +1189,8 @@ uint64_t rf_next_time(const rf_peer *peer) {
             next = earlier(next, to_resend(peer, r) ? 0 : r->deadline);
         }
     }
-    for (uint32_t i = 0; i < peer->config.max_ids; i++) {
-        const taken *t = &peer->ids[i];
-        if (t->used && t->ended) {
-            next = earlier(next, forget_at(peer, t));
-        }
+    if (peer->ids.timed > 0) {
+        next = earlier(next, forget_at(peer, &peer->ids.slots[peer->ids.times[0]]));
     }
     for (uint32_t i = 0; i < peer->config.max_watches; i++) {
         if (to_watch_again(peer, &peer->watches[i])) {

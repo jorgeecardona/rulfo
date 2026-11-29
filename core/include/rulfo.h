@@ -212,8 +212,9 @@ typedef struct {
     uint32_t max_requests;    /* open requests this side can have */
     /* Request ids this side can keep as the replier. An id stays until its deadline plus
      * keep_ms, so new requests above max_ids / (deadline + keep_ms) per second are refused as
-     * busy: 4096 ids, 10 s deadlines and 60 s keep allow 58 per second. Calls take time in
-     * proportion to max_ids. */
+     * busy: 4096 ids, 10 s deadlines and 60 s keep allow 58 per second. At most 2^30. A slot is
+     * at most 56 bytes and its index at most 20 more. The time of a call does not grow with
+     * max_ids, except for rf_peer_init. */
     uint32_t max_ids;
     uint32_t max_deadline_ms; /* a request with a deadline further away is refused */
     /* Link check (docs/operations.md): 0 disables it. When > 0, silent_ms must also be > 0. */

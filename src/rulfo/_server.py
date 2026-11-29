@@ -33,7 +33,7 @@ class Server:
     again does not run twice. A ``Peer`` that is idle and has no connection is dropped when the
     next connection arrives. A ``Peer`` with an open ``Watch`` is not idle.
 
-    Each ``Peer`` allocates memory (about 238 KB with the default ``max_ids``), and the limits of
+    Each ``Peer`` allocates memory (about 290 KB with the default ``max_ids``), and the limits of
     ``config`` count for each party separately.
 
     Use it from one event loop.
