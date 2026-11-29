@@ -453,32 +453,42 @@ uv run pytest -q tests/test_chunks_model.py
 ### Rules
 
 1. C1. On each connection the sender first offers the body.
-2. C2. The receiver answers the offer, and each chunk, with the number of chunks that it has, from
-   the first one without a gap.
+2. C2. The receiver answers the offer, and each chunk, with the number of chunks that it has taken,
+   from the first one without a gap.
 3. C3. The sender sends no chunk on a connection before it read that number. It goes on from there.
 4. C4. The receiver keeps its chunks when a connection ends.
-5. C5. The receiver keeps the fact that it gave the body to its program, and gives it once.
+5. C5. After the whole body, the receiver gives it to its program once, keeps no chunk, and keeps
+   the fact.
 6. C6. At most a window of chunks is sent beyond the last number that the sender read.
+7. C7. An offer has a tag that names the body. An offer with another tag drops the chunks held.
+8. C8. At the deadline the sender sends nothing more, and the receiver drops the chunks.
+9. C9. A receiver can refuse an offer, and a sender can stop. Then C8 holds for both. A refusal is
+   said again for each later offer. A STOP can be lost: then the deadline ends the receiver.
 
 ### What it checks
 
-The model has one body of 1 to 4 chunks, up to 3 cuts and up to 2 restarts of the receiver. A cut
-loses what is on the way, in both directions.
+The model has one id, a body of 1 to 4 chunks, up to 2 cuts, one restart of the receiver, one
+restart of the sender (another body under the same id), one refusal, one stop and the deadline of
+each side. A cut loses what is on the way, in both directions.
 
 | Property | Statement | Fails without |
 |---|---|---|
-| No gap | Each chunk that arrives is the one that the receiver needs next. | C3, not reading an old connection |
-| Goes on | Without a restart, no chunk that the sender knows had arrived is sent again. | C4 |
-| Given once | The program gets the body once, and once more after each restart at most. | C5 |
-| Window | At most a window of chunks is on the way. | |
-| Arrives | The program gets the body when cuts and restarts stop. | |
+| No gap | Each chunk that arrives for a body that goes on is the one needed next. | C3, not reading an old connection |
+| One body | The chunks that are joined are of one body. | C7 |
+| Goes on | No chunk that the sender knows had arrived is sent again. | C4 |
+| Given once | The program gets a body once for the id, and once more after each restart at most. | C5 |
+| Freed | A receiver for which the body is over holds no chunk of it. | C8 and C9 on the receiver |
+| Ends | A sender whose body is over sends no chunk. | C8 and C9 on the sender |
+| Arrives | The program gets a body, with no refusal, stop or deadline. | |
 
 ### What it does not prove
 
-- Deadlines, and how long the receiver keeps chunks and the fact of C5.
+- How long the receiver keeps the fact of C5, and that every side's deadline passes.
 - The sender keeps the whole body: a restarted receiver needs it from the first chunk.
+- The window (C6) only limits what is sent: no property says how much memory it takes.
+- Bodies in both directions at once, and two bodies on one connection.
 - That a PING waits for one chunk at most. That is about the order of frames in the send buffer.
-- Bytes, a size that changes, two bodies at a time, and any code.
+- Two receivers of one id, bytes and any code.
 
 ## network
 
@@ -508,8 +518,7 @@ more than once. The holder changes the value 1 to 3 times.
 
 | Property | Statement | Fails without |
 |---|---|---|
-| Never goes back | The watcher's version never gets lower. | N1 |
-| Answers are true | The holder never believes that the watcher has a version that it does not have. | |
+| Never goes back | The watcher's version never gets lower. It says N1 again. | N1 |
 | Arrives | The watcher ends with the last version. | N2 |
 
 "Arrives" holds when a message that is sent again and again arrives at some point. On a network
@@ -519,5 +528,7 @@ that loses every message nothing arrives.
 
 - Real time: how often the holder sends again, and how much traffic that is.
 - A network that changes bytes, and anyone who sends false messages.
-- A restart, a new connection, more than one key or watcher, and a value above one datagram.
+- A restart. A holder that restarts counts from 0 again, and a watcher that keeps N1 takes nothing
+  until the count passes its own. A design with datagrams needs a number for each start of a holder.
+- A new connection, more than one key or watcher, and a value above one datagram.
 

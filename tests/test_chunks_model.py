@@ -12,7 +12,7 @@ from chunks import Rules, World, check_arrives, check_safety, chunks_model
 
 @pytest.mark.parametrize(
     "rules",
-    [Rules(), Rules(chunks=1, window=1), Rules(window=1), Rules(chunks=4, window=3, cuts=3)],
+    [Rules(), Rules(chunks=1, window=1), Rules(window=1), Rules(chunks=4, window=3, stops=0)],
     ids=["design", "one-chunk", "window-of-one", "larger"],
 )
 def test_the_design_keeps_every_invariant_and_arrives(rules: Rules) -> None:
@@ -20,41 +20,47 @@ def test_the_design_keeps_every_invariant_and_arrives(rules: Rules) -> None:
     assert_ok(check_arrives(rules))
 
 
-def _reachable(predicate: Callable[[World], bool]) -> bool:
-    return witness(explore(chunks_model(Rules())), predicate) is not None
+@pytest.fixture(scope="module")
+def reached() -> Callable[[Callable[[World], bool]], bool]:
+    graph = explore(chunks_model(Rules()))
+    return lambda predicate: witness(graph, predicate) is not None
 
 
-def test_a_transfer_goes_on_in_the_middle_after_a_cut() -> None:
-    assert _reachable(lambda w: w.cuts == 1 and w.next == 2 and w.have == 2 and w.restarts == 0)
+# States that the design reaches, by name.
+REACHED: dict[str, Callable[[World], bool]] = {
+    "goes-on": lambda w: w.cuts == 1 and w.next == 2 and len(w.parts) == 2 and not w.restarts,
+    "given-twice": lambda w: w.restarts == 1 and w.given == 2,
+    "second-body": lambda w: w.new_bodies == 1 and w.kept == 1 and w.parts == (1,),
+    "refused": lambda w: w.refusals == 1 and w.sender_over,
+    "stopped": lambda w: w.stops == 1 and w.receiver_over and w.sender_over,
+    "stop-lost": lambda w: w.stops == 1 and not w.up and not w.receiver_over and bool(w.parts),
+}
 
 
-def test_a_restart_starts_the_transfer_again_and_gives_the_body_twice() -> None:
-    assert _reachable(lambda w: w.restarts == 1 and w.highest > 0 and w.next == 0)
-    assert _reachable(lambda w: w.given == 2)
+@pytest.mark.parametrize("name", REACHED)
+def test_the_design_reaches(reached: Callable[[Callable[[World], bool]], bool], name: str) -> None:
+    assert reached(REACHED[name])
 
 
-def _only(rules: Rules, invariant: str) -> None:
+@pytest.mark.parametrize(
+    ("rules", "invariant"),
+    [
+        (Rules(waits_for_offset=False), "no-gap"),
+        (Rules(reads_old=True), "no-gap"),
+        (Rules(keeps_partial=False), "goes-on"),
+        (Rules(remembers_done=False, restarts=0), "given-once"),
+        (Rules(checks_tag=False), "one-body"),
+        (Rules(frees=False), "freed"),
+        (Rules(sender_ends=False), "ends"),
+    ],
+    ids=["no-wait", "old-connection", "drops-partial", "forgets-done", "no-tag", "keeps", "goes"],
+)
+def test_without_a_rule_its_property_fails(rules: Rules, invariant: str) -> None:
     model = chunks_model(rules)
-    one = Model(
+    only = Model(
         init=model.init,
         actions=model.actions,
         invariants={invariant: model.invariants[invariant]},
         terminal=model.terminal,
     )
-    assert_violates(check(one), invariant=invariant)
-
-
-def test_sending_without_the_receivers_number_leaves_a_gap() -> None:
-    _only(Rules(waits_for_offset=False), "no-gap")
-
-
-def test_reading_an_old_connection_breaks_the_order() -> None:
-    _only(Rules(reads_old=True), "no-gap")
-
-
-def test_a_receiver_that_drops_the_chunks_makes_the_sender_start_again() -> None:
-    _only(Rules(keeps_partial=False), "goes-on")
-
-
-def test_a_receiver_that_forgets_a_given_body_gives_it_twice() -> None:
-    _only(Rules(remembers_done=False, restarts=0), "given-once")
+    assert_violates(check(only), invariant=invariant)

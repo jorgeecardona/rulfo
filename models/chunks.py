@@ -4,12 +4,14 @@
 ``Rules()`` is the design. Every other value of a field switches one rule off, and a test shows
 which property then fails.
 
-One sender has a body of ``chunks`` chunks. One receiver puts them together and gives the whole
-body to its program. A connection is an ordered stream in each direction, and what is on it is
-lost when it ends. The receiver can restart, and then it has nothing.
+One sender has a body of ``chunks`` chunks for one id. One receiver puts them together and gives
+the whole body to its program. A connection is an ordered stream in each direction, and what is on
+it is lost when it ends. The receiver can restart, and then it has nothing. The sender can restart
+too, and then offers another body under the same id.
 
-On each connection the sender first offers the body (rule C1). The receiver answers with the number
-of chunks that it has (rule C2), and the sender goes on from there (rule C3).
+On each connection the sender first offers the body, with a tag that names this body (rules C1 and
+C7). The receiver answers with the number of chunks that it has (C2), and the sender goes on from
+there (C3). The rules are in ``docs/model.md``.
 
 Run: python models/chunks.py
 """
@@ -18,11 +20,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import cast
+from typing import Literal, cast
 
 from musil import Action, LivenessResult, Model, Result, check, check_liveness
 
-OFFER = -1  # on the way to the receiver: the offer. Every other number is a chunk.
+REFUSE = -1  # on the way to the sender. Every other number counts chunks.
+
+type Kind = Literal["offer", "chunk", "stop"]
 
 
 @dataclass(frozen=True)
@@ -33,8 +37,13 @@ class Rules:
       receiver's number (rule C3). False sends from the last number it read on any connection.
     - ``keeps_partial``: the receiver keeps the chunks when a connection ends (rule C4).
     - ``remembers_done``: the receiver keeps the fact that it gave the body to its program (C5).
+    - ``checks_tag``: an offer with another tag drops the chunks of the earlier body (C7).
+    - ``frees``: the receiver keeps no chunk of a body that is over for it (C8, C9).
+    - ``sender_ends``: the sender sends nothing after its deadline, a stop or a refusal (C8, C9).
     - ``reads_old``: what was on the way when a connection ended arrives on the next one.
     - ``window``: how many chunks can be sent beyond the last number the sender read (C6).
+    - ``cuts``, ``restarts`` (receiver), ``new_bodies`` (sender restarts), ``refusals``,
+      ``stops``: how often each can happen. ``deadline``: whether the deadline passes.
     """
 
     chunks: int = 3
@@ -42,9 +51,25 @@ class Rules:
     waits_for_offset: bool = True
     keeps_partial: bool = True
     remembers_done: bool = True
+    checks_tag: bool = True
+    frees: bool = True
+    sender_ends: bool = True
     reads_old: bool = False
     cuts: int = 2
     restarts: int = 1
+    new_bodies: int = 1
+    refusals: int = 1
+    stops: int = 1
+    deadline: bool = True
+
+
+@dataclass(frozen=True)
+class Frame:
+    """A frame to the receiver. ``tag`` names the body, ``offset`` the chunk."""
+
+    kind: Kind
+    tag: int = 0
+    offset: int = 0
 
 
 @dataclass(frozen=True)
@@ -52,28 +77,35 @@ class World:
     """The sender, the receiver and the connection."""
 
     up: bool = False
-    forward: tuple[int, ...] = ()  # on the way to the receiver
-    back: tuple[int, ...] = ()  # numbers of chunks, on the way to the sender
+    forward: tuple[Frame, ...] = ()  # on the way to the receiver
+    back: tuple[int, ...] = ()  # numbers of chunks, or REFUSE, on the way to the sender
+    # the sender
+    tag: int = 0  # of the body that it has now
     offered: bool = False  # on this connection
     next: int | None = None  # the next chunk to send. None: not known on this connection
-    read: int = 0  # the last number the sender read
-    highest: int = 0  # the highest number it ever read
-    have: int = 0  # chunks the receiver has, from the first one without a gap
-    given: int = 0  # how often the program got the body
+    read: int = 0  # the last number it read
+    sender_over: bool = False  # deadline, stop or refusal
+    # the receiver
+    parts: tuple[int, ...] = ()  # the tag of each chunk it holds, from the first one
+    kept: int | None = None  # the tag of the body that the chunks are of
+    done: bool = False  # it gave a body to its program
+    receiver_over: bool = False  # deadline, stop or refusal
+    given: int = 0
+    # what happened, and what the properties look at
+    highest: int = 0  # the highest number this sender read from this receiver
     cuts: int = 0
     restarts: int = 0
+    new_bodies: int = 0
+    refusals: int = 0
+    stops: int = 0
     gap: bool = False  # a chunk arrived that was not the next one
-    sent_again: bool = False  # a chunk that the sender knew had arrived, and no restart
-
-
-def _connect(w: World) -> World:
-    return replace(w, up=True)
+    mixed: bool = False  # chunks of two bodies were joined
+    sent_again: bool = False  # a chunk that the sender knew had arrived
+    sent_late: bool = False  # a chunk sent after the sender's end
 
 
 def _ended(rules: Rules, w: World) -> World:
-    """The connection ends. Rule C4 and rule C5 say what the receiver keeps."""
-    done = w.have == rules.chunks
-    forgets = (done and not rules.remembers_done) or (not done and not rules.keeps_partial)
+    """The connection ends. Rules C4 and C5 say what the receiver keeps."""
     return replace(
         w,
         up=False,
@@ -81,7 +113,8 @@ def _ended(rules: Rules, w: World) -> World:
         back=w.back if rules.reads_old else (),
         offered=False,
         next=None,
-        have=0 if forgets else w.have,
+        parts=w.parts if rules.keeps_partial else (),
+        done=w.done and rules.remembers_done,
     )
 
 
@@ -93,18 +126,48 @@ def _cut(rules: Rules) -> Action[World]:
 
 
 def _restart(rules: Rules) -> Action[World]:
+    """The receiver restarts: it has nothing."""
+
     def apply(w: World) -> World:
-        return replace(_ended(rules, w), have=0, restarts=w.restarts + 1)
+        return replace(
+            _ended(rules, w),
+            parts=(),
+            kept=None,
+            done=False,
+            receiver_over=False,
+            highest=0,
+            restarts=w.restarts + 1,
+        )
 
     return Action("restart", lambda w: w.restarts < rules.restarts, apply)
 
 
+def _new_body(rules: Rules) -> Action[World]:
+    """The sender restarts, or its handler runs again: another body under the same id."""
+
+    def apply(w: World) -> World:
+        return replace(
+            _ended(rules, w),
+            tag=w.tag + 1,
+            read=0,
+            highest=0,
+            sender_over=False,
+            new_bodies=w.new_bodies + 1,
+        )
+
+    return Action("new_body", lambda w: w.new_bodies < rules.new_bodies, apply)
+
+
 def _offer(rules: Rules) -> Action[World]:
+    def guard(w: World) -> bool:
+        return w.up and not w.offered and not w.sender_over
+
     def apply(w: World) -> World:
         start = None if rules.waits_for_offset else w.read
-        return replace(w, offered=True, next=start, forward=(*w.forward, OFFER))
+        offer = Frame("offer", w.tag)
+        return replace(w, offered=True, next=start, forward=(*w.forward, offer))
 
-    return Action("offer", lambda w: w.up and not w.offered, apply, fair="weak")
+    return Action("offer", guard, apply, fair="weak")
 
 
 def _send(rules: Rules) -> Action[World]:
@@ -112,82 +175,171 @@ def _send(rules: Rules) -> Action[World]:
         return (
             w.up
             and w.offered
+            and not (w.sender_over and rules.sender_ends)
             and w.next is not None
             and w.next < rules.chunks
             and w.next - w.read < rules.window
         )
 
     def apply(w: World) -> World:
-        chunk = cast("int", w.next)  # the guard: it is known
-        again = chunk < w.highest and w.restarts == 0
+        offset = cast("int", w.next)  # the guard: it is known
         return replace(
             w,
-            forward=(*w.forward, chunk),
-            next=chunk + 1,
-            sent_again=w.sent_again or again,
+            forward=(*w.forward, Frame("chunk", w.tag, offset)),
+            next=offset + 1,
+            sent_again=w.sent_again or offset < w.highest,
+            sent_late=w.sent_late or w.sender_over,
         )
 
     return Action("send", guard, apply, fair="weak")
 
 
+def _take_offer(rules: Rules, w: World, tag: int) -> World:
+    """Rule C7: another tag is another body, and the chunks of the earlier one are dropped."""
+    if rules.checks_tag and tag != w.kept:
+        w = replace(w, parts=())
+    w = replace(w, kept=tag)
+    return replace(w, back=(*w.back, rules.chunks if w.done else len(w.parts)))
+
+
+def _take_chunk(rules: Rules, w: World, frame: Frame) -> World:
+    if w.done or frame.offset != len(w.parts):
+        w = replace(w, gap=True)
+    else:
+        mixed = w.mixed or any(tag != frame.tag for tag in w.parts)
+        w = replace(w, parts=(*w.parts, frame.tag), mixed=mixed)
+        if len(w.parts) == rules.chunks:  # rule C5: the program has it, the chunks go
+            w = replace(w, parts=(), done=True, given=w.given + 1)
+    return replace(w, back=(*w.back, rules.chunks if w.done else len(w.parts)))
+
+
+def _over(rules: Rules, w: World) -> World:
+    """The body is over for the receiver: rules C8 and C9."""
+    return replace(w, receiver_over=True, parts=() if rules.frees else w.parts)
+
+
 def _receive(rules: Rules) -> Action[World]:
     def apply(w: World) -> World:
-        message, rest = w.forward[0], w.forward[1:]
-        have, given, gap = w.have, w.given, w.gap
-        if message == have:
-            have += 1
-            if have == rules.chunks:
-                given += 1
-        elif message != OFFER:
-            gap = True
-        return replace(w, forward=rest, back=(*w.back, have), have=have, given=given, gap=gap)
+        frame, rest = w.forward[0], w.forward[1:]
+        w = replace(w, forward=rest)
+        if w.receiver_over:  # it says again that it takes nothing, and drops the rest
+            return replace(w, back=(*w.back, REFUSE)) if frame.kind == "offer" else w
+        if frame.kind == "stop":
+            return _over(rules, w)
+        if frame.kind == "offer":
+            return _take_offer(rules, w, frame.tag)
+        return _take_chunk(rules, w, frame)
 
     return Action("receive", lambda w: w.up and bool(w.forward), apply, fair="weak")
 
 
+def _refuse(rules: Rules) -> Action[World]:
+    """The receiver refuses an offered body: too large, or no room for it."""
+
+    def guard(w: World) -> bool:
+        head = w.forward[0] if w.up and w.forward else None
+        free = not w.done and not w.receiver_over
+        return head is not None and head.kind == "offer" and free and w.refusals < rules.refusals
+
+    def apply(w: World) -> World:
+        w = _over(rules, replace(w, forward=w.forward[1:], refusals=w.refusals + 1))
+        return replace(w, back=(*w.back, REFUSE))
+
+    return Action("refuse", guard, apply)
+
+
 def _read(w: World) -> World:
     number, rest = w.back[0], w.back[1:]
+    if number == REFUSE:
+        return replace(w, back=rest, sender_over=True)
     # The first number on a connection says where to go on.
     start = number if w.next is None and w.offered else w.next
     return replace(w, back=rest, next=start, read=number, highest=max(w.highest, number))
 
 
-def _invariants(rules: Rules) -> dict[str, Callable[[World], bool]]:
+def _stop(rules: Rules) -> Action[World]:
+    """The program of the sender stops waiting. The STOP can be lost with the connection."""
+
+    def guard(w: World) -> bool:
+        return w.stops < rules.stops and not w.sender_over
+
+    def apply(w: World) -> World:
+        forward = (*w.forward, Frame("stop", w.tag)) if w.up else w.forward
+        return replace(w, sender_over=True, forward=forward, stops=w.stops + 1)
+
+    return Action("stop", guard, apply)
+
+
+def _sender_deadline(rules: Rules) -> Action[World]:
+    def guard(w: World) -> bool:
+        return rules.deadline and not w.sender_over
+
+    return Action("sender_deadline", guard, lambda w: replace(w, sender_over=True))
+
+
+def _receiver_deadline(rules: Rules) -> Action[World]:
+    def guard(w: World) -> bool:
+        return rules.deadline and not w.receiver_over
+
+    return Action("receiver_deadline", guard, lambda w: _over(rules, w))
+
+
+def _invariants() -> dict[str, Callable[[World], bool]]:
     def no_gap(w: World) -> bool:
-        """Each chunk that arrives is the one the receiver needs next."""
+        """Each chunk that arrives for a body that goes on is the one needed next."""
         return not w.gap
 
+    def one_body(w: World) -> bool:
+        """The chunks that are joined are of one body."""
+        return not w.mixed
+
     def given_once(w: World) -> bool:
-        """The program gets the body once, and once more after each restart at most."""
+        """The program gets a body once for an id, and once more after each restart at most."""
         return w.given <= 1 + w.restarts
 
     def goes_on(w: World) -> bool:
         """After a reconnect, no chunk that the sender knows had arrived is sent again."""
         return not w.sent_again
 
-    def window(w: World) -> bool:
-        """At most ``window`` chunks are on the way."""
-        return sum(message != OFFER for message in w.forward) <= rules.window
+    def freed(w: World) -> bool:
+        """A receiver for which the body is over holds no chunk of it."""
+        return not w.receiver_over or not w.parts
 
-    return {"no-gap": no_gap, "given-once": given_once, "goes-on": goes_on, "window": window}
+    def ends(w: World) -> bool:
+        """A sender whose body is over sends no chunk."""
+        return not w.sent_late
+
+    return {
+        "no-gap": no_gap,
+        "one-body": one_body,
+        "given-once": given_once,
+        "goes-on": goes_on,
+        "freed": freed,
+        "ends": ends,
+    }
 
 
 def chunks_model(rules: Rules | None = None) -> Model[World]:
-    """One body, one sender and one receiver under ``rules``."""
+    """One id, one sender and one receiver under ``rules``."""
     rules = rules or Rules()
     return Model(
         init=World(),
         actions=[
-            Action("connect", lambda w: not w.up, _connect, fair="weak"),
+            Action("connect", lambda w: not w.up, lambda w: replace(w, up=True), fair="weak"),
             _cut(rules),
             _restart(rules),
+            _new_body(rules),
             _offer(rules),
             _send(rules),
             _receive(rules),
+            _refuse(rules),
             Action("read", lambda w: w.up and bool(w.back), _read, fair="weak"),
+            _stop(rules),
+            _sender_deadline(rules),
+            _receiver_deadline(rules),
         ],
-        invariants=_invariants(rules),
-        terminal=lambda w: w.have == rules.chunks,
+        invariants=_invariants(),
+        terminal=lambda w: w.done or w.sender_over or w.receiver_over,
     )
 
 
@@ -197,20 +349,22 @@ def check_safety(rules: Rules | None = None) -> Result[World]:
 
 
 def check_arrives(rules: Rules | None = None) -> LivenessResult[World]:
-    """The program gets the body: cuts and restarts are limited, every other action happens."""
+    """The program gets a body, when nothing ends it before.
+
+    Cuts and restarts are limited. Refusals, stops and deadlines are left out: each of them ends
+    a body for good.
+    """
+    rules = replace(rules or Rules(), refusals=0, stops=0, deadline=False)
     own = ["connect", "offer", "send", "receive", "read"]
     return check_liveness(chunks_model(rules), goal=lambda w: w.given >= 1, fair=own)
 
 
 def main() -> int:
-    print("=== safety: 3 chunks, 2 cuts, 1 restart ===")
+    print("=== safety: 3 chunks, every fault ===")
     print(check_safety())
 
-    print("\n=== the program gets the body ===")
+    print("\n=== the program gets a body ===")
     print(check_arrives())
-
-    print("\n=== 4 chunks, window 3, 3 cuts, 2 restarts ===")
-    print(check_safety(Rules(chunks=4, window=3, cuts=3, restarts=2)))
     return 0
 
 

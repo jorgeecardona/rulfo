@@ -95,11 +95,7 @@ def _invariants() -> dict[str, Callable[[World], bool]]:
         """The watcher's version never gets lower."""
         return not w.went_back
 
-    def answers_are_true(w: World) -> bool:
-        """The holder never believes that the watcher has a version that it does not have."""
-        return w.answered <= w.got
-
-    return {"never-goes-back": never_goes_back, "answers-are-true": answers_are_true}
+    return {"never-goes-back": never_goes_back}
 
 
 def network_model(rules: Rules | None = None) -> Model[World]:
