@@ -82,8 +82,8 @@ A STOP saves work: the handler of a request that nobody waits for is cancelled. 
 nothing. A requester that stopped waiting cannot learn whether the handler was cancelled.
 
 In the Python package, `Peer.request` and `Peer.stream` send a STOP when the program stops
-waiting: see [Cancel](python.md#cancel). `request_copy` sends none, because rule 17 cannot be
-known there: another process may send the same id.
+waiting: see [Cancel](python.md#cancel). `request_copy` sends one only with `stop=True`, because
+only the program knows rule 17 there: whether another process sends the same id.
 
 A STOP stops nothing in these cases, and the handler then runs to its end or to its deadline:
 

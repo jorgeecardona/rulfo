@@ -249,6 +249,7 @@ class Server:
         *,
         deadline_ms: int,
         sent_before: bool,
+        stop: bool = False,
     ) -> Result:
         """Sends to ``name`` a request whose id and deadline the caller chose.
 
@@ -265,7 +266,12 @@ class Server:
         party = self._party(name)
         try:
             return await party.peer.request_copy(
-                request_id, key, body, deadline_ms=deadline_ms, sent_before=sent_before
+                request_id,
+                key,
+                body,
+                deadline_ms=deadline_ms,
+                sent_before=sent_before,
+                stop=stop,
             )
         finally:
             if party.serving == 0 and party.peer.idle and self._parties.get(name) is party:

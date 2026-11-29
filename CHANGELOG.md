@@ -7,7 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.32] - 2026-11-29
+## [0.1.33] - 2026-11-29
+
+### Added
+
+- `request_copy(..., stop=True)`, on `Peer` and `Server`: cancelling the call cancels the handler
+  on the other side, as for `request`. Pass it only when no other process sends the id.
 
 ### Changed
 

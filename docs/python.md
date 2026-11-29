@@ -169,7 +169,7 @@ happens on the current connection: both sides need `ping` above 0. See the
 - No STOP is sent in these cases, and the handler runs to its end or to the deadline:
     - there is no connection at that moment, or its handshake is not done;
     - the other side runs rulfo 0.1.26 or earlier;
-    - the call is `request_copy`: another process may wait for the same id;
+    - the call is `request_copy` without `stop=True`: another process may wait for the same id;
     - the `Peer` is closed with `aclose`.
 - A STOP has no answer, and it is lost when the connection ends before the other side reads it.
   Nothing tells the program whether the handler was cancelled.
@@ -286,6 +286,9 @@ result = await server.request_copy(
   differ by more, or a clock that jumps, can make a request run twice.
 - Cancelling the call of `request_copy` sends no STOP: a second process that sends the id would
   wait for a handler that was cancelled, and get `expired`. The request may run to its end.
+- Pass `stop=True` when no other process sends this id, now or later: for example in a process
+  that took the request over and is the only one that can. Cancelling the call then cancels the
+  handler, as for `request`.
 - Do not send an id again from the same `Peer` after you cancelled its call.
 
 ## Without asyncio

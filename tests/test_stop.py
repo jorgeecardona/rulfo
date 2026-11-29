@@ -26,6 +26,7 @@ from rulfo import (
     StreamStalled,
     Transport,
 )
+from rulfo._peer import _boot_clock  # pyright: ignore[reportPrivateUsage]
 from rulfo.testing import memory_pair
 from test_peer_asyncio import Gate, run, until, wired
 from test_server import clock
@@ -435,6 +436,29 @@ def test_a_stop_in_the_same_read_as_its_request_ends_the_request() -> None:
     run(test)
 
 
+@pytest.mark.parametrize("sent_before", [False, True])
+def test_a_cancelled_copy_with_stop_cancels_its_handler(sent_before: bool) -> None:  # noqa: FBT001
+    async def test() -> None:
+        gate = Gate()
+        async with wired({"gate": gate}) as wire:
+            asking = asyncio.create_task(
+                wire.client.request_copy(
+                    os.urandom(16),
+                    "gate",
+                    deadline_ms=_boot_clock() + LONG * 1000,
+                    sent_before=sent_before,
+                    stop=True,
+                )
+            )
+            await until(lambda: len(gate.started) == 1)
+            asking.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asking
+            await soon(lambda: gate.cancelled and not wire.server.running)
+
+    run(test)
+
+
 def test_a_cancelled_copy_does_not_stop_the_request_that_another_process_takes_over() -> None:
     """Rule 17: ``request_copy`` sends no STOP, so the second process gets its outcome."""
 
@@ -497,18 +521,31 @@ def test_closing_a_peer_sends_no_stop() -> None:
     run(test)
 
 
-def test_a_server_stops_the_handler_of_a_client() -> None:
+@pytest.mark.parametrize("copy", [False, True], ids=["request", "request_copy"])
+def test_a_server_stops_the_handler_of_a_client(copy: bool) -> None:  # noqa: FBT001
     async def test() -> None:
         gate = Gate()
-        server = Server()
-        client = Peer(handlers={"gate": gate})
+        server = Server(clock=clock)
+        client = Peer(handlers={"gate": gate}, clock=clock)
         near, far = memory_pair()
         tasks = [
             asyncio.create_task(client.serve(near)),
             asyncio.create_task(server.serve("a", far)),
         ]
         await until(lambda: "a" in server.connected)
-        asking = asyncio.create_task(server.request("a", "gate", timeout=LONG))
+        call = (
+            server.request_copy(
+                "a",
+                os.urandom(16),
+                "gate",
+                deadline_ms=clock() + LONG * 1000,
+                sent_before=False,
+                stop=True,
+            )
+            if copy
+            else server.request("a", "gate", timeout=LONG)
+        )
+        asking = asyncio.create_task(call)
         await until(lambda: len(gate.started) == 1)
         asking.cancel()
         with pytest.raises(asyncio.CancelledError):

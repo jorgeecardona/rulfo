@@ -526,7 +526,7 @@ class Peer:
         pending = _Pending(asyncio.get_running_loop().create_future())
         return await self._call(request_id, key, body, deadline, pending)
 
-    async def request_copy(
+    async def request_copy(  # noqa: PLR0913
         self,
         request_id: bytes,
         key: str,
@@ -534,6 +534,7 @@ class Peer:
         *,
         deadline_ms: int,
         sent_before: bool,
+        stop: bool = False,
     ) -> Result:
         """Sends a request whose id and deadline the caller chose, and returns its outcome.
 
@@ -547,10 +548,11 @@ class Peer:
         the id. A replier that cannot take it (no handler for the key, or a limit reached) does
         not answer, and the call ends ``expired`` at the deadline.
 
-        Cancelling the call stops the wait and tells the other side nothing: another process
-        may wait for this id, and a handler that is cancelled gives it ``expired``. The request
-        may run to its end. Do not send an id again from this ``Peer`` after you cancelled its
-        call.
+        Cancelling the call stops the wait. With ``stop`` false it tells the other side
+        nothing: another process may wait for this id, and a handler that is cancelled gives it
+        ``expired``. The request may run to its end. With ``stop`` true the other side cancels
+        the handler, as for ``request``. Do not send an id again from this ``Peer`` after you
+        cancelled its call.
 
         Args:
             request_id: 16 random bytes, the same in every copy.
@@ -558,6 +560,8 @@ class Peer:
             body: The bytes for the handler.
             deadline_ms: When the request expires, in milliseconds on ``clock``.
             sent_before: Whether a copy may have been sent already. When in doubt, pass true.
+            stop: Whether cancelling the call cancels the handler. Pass true only when no other
+                process sends this id, now or later.
 
         Raises:
             ValueError: An id that is not 16 bytes, a deadline too far away, an empty key, or a
@@ -573,7 +577,7 @@ class Peer:
         if deadline_ms - self._clock() > _LONGEST_TIMEOUT * 1000:
             msg = f"the deadline is more than {_LONGEST_TIMEOUT} seconds away"
             raise ValueError(msg)
-        pending = _Pending(asyncio.get_running_loop().create_future(), stop=False)
+        pending = _Pending(asyncio.get_running_loop().create_future(), stop=stop)
         return await self._call(
             request_id, key, body, deadline_ms, pending, sent_before=sent_before
         )

@@ -1,7 +1,8 @@
 ---
 title: "request_copy never stops its handler"
-status: open
+status: done
 area: python
+fixed_in: 0.1.33
 filed: 2026-11-28
 scope: S
 verify: test
@@ -19,3 +20,5 @@ A program that knows it is the only sender has no way to say so. One way: an arg
 STOP as `request` does.
 
 Do it when a program asks for it.
+
+Fixed in 0.1.33: `request_copy(..., stop=True)`, also on `Server`.
