@@ -2,7 +2,7 @@
 
 This page defines the bytes two rulfo peers exchange. Version 1. It covers the `request`
 operation and the PING of the link check (see [Operations](operations.md)). The frames of
-`latest` have [a section of their own](#latest).
+[`latest`](#latest) and of [large bodies in chunks](#chunks) have sections of their own.
 
 ## Transport
 
@@ -30,7 +30,8 @@ Each side sends 8 bytes once, before any frame.
 | 1 | this peer sends PING frames and accepts them ([link check](operations.md#link-check)) |
 | 2 | this peer holds values ([latest](#latest)) |
 | 3 | this peer accepts STOP ([stopping a request](operations.md#stopping-a-request)) |
-| 4 to 15 | not assigned |
+| 4 | this peer takes request bodies in [chunks](#chunks). The Python package does not set it |
+| 5 to 15 | not assigned |
 
 A peer that reads a wrong magic, a version it does not implement or a non-zero reserved byte
 closes the connection.
@@ -75,8 +76,8 @@ The id of STOP is the id of the request that the requester no longer waits for. 
 sends a STOP only after it read a preface with bit 3. A peer of 0.1.26 or older has no bit 3 and
 closes the connection on kind `0x06`, so it never gets one.
 
-Kinds `0x10` to `0x3F` are reserved for the operations that are not designed yet. Every other
-value is unassigned.
+Kinds `0x10` to `0x14` are used by [`latest`](#latest) and [chunks](#chunks). `0x15` to `0x3F`
+are reserved for the operations that are not designed yet. Every other value is unassigned.
 
 ## Clocks and deadlines
 
@@ -107,7 +108,7 @@ most that limit. [Operations](operations.md#clocks) says how long a replier keep
     - unknown kind, or non-zero unused flag
     - a key on a kind that has no key, or a REQUEST with an empty key
     - END with a body
-    - END with both flags
+    - END with more than one flag
     - END with a flag and an argument other than `0`
     - CLOCK with a key, a body, a flag or a non-zero id
     - a second CLOCK, or another frame before the CLOCK
@@ -148,7 +149,8 @@ is above `Config.max_value` of the watcher.
 | `0x12` | UNWATCH | watcher | no | `0` | none |
 
 The id of all three is the watch id. WATCH and UNWATCH have no body. The body of VALUE is the
-value. The reserved kinds become `0x13` to `0x3F`.
+value. The reserved kinds become `0x15` to `0x3F`,
+after the two of [chunks](#chunks).
 
 A VALUE needs no capability bit of the watcher. A holder sends it only for an id that it read in a
 WATCH on this connection, so a peer that never sends a WATCH never gets one.
@@ -168,6 +170,57 @@ Dropped, not errors:
 - VALUE with a version that is not higher than the last one of that watch on this connection
 
 An id is no longer watched after its UNWATCH, after a refused VALUE and when the connection ends.
+
+## chunks
+
+A request body of any length goes in pieces, and the transfer goes on after a reconnect. Other
+frames can go between the pieces. The rules are in the [model](model.md#chunks).
+
+Only the C core does this, with its `max_bodies` setting, which is 0 by default. The Python
+package announces no bit 4. Replies are not sent in chunks yet.
+
+Both prefaces need bit 4 before a side sends anything of this section.
+
+| Kind | Name | Sender | Key | Argument | Flags |
+|---|---|---|---|---|---|
+| `0x13` | DATA | requester | no | where the bytes start in the body | bit 0: of a reply body |
+| `0x14` | ACK | replier | no | bytes of the body held, from the first one | bit 0: of a reply body |
+
+| Addition to a kind | Meaning |
+|---|---|
+| REQUEST, flag bit 1 | the body of the frame is an offer, and the request body follows in DATA |
+| REPLY, flag bit 1 | the same for a reply. Not used yet |
+| END, flag bit 2 | refused: the offered body is too large. The outcome is `busy` |
+
+An offer is 16 bytes after the key: the total length of the body (8 bytes, 1 or more), then a tag
+that names the body (8 bytes). The sender uses another tag for another body under the same id.
+
+The body of DATA has 1 to 262144 bytes, and at most the largest `length`. ACK has no body.
+
+How a body goes:
+
+1. The requester sends the REQUEST with the offer, and again on each new connection, marked as
+   sent again.
+2. The replier answers with an ACK: the bytes that it holds. For a request that has its whole
+   body, that is the total.
+3. The requester sends DATA from that number, at most 1 MiB beyond the last ACK.
+4. The replier sends an ACK as its program stores the bytes. After the last byte the request is
+   taken, as one with the body in its frame.
+
+Protocol errors, added:
+
+- DATA, ACK, a chunked flag or END with flag bit 2 without bit 4 on both prefaces
+- REPLY with flag bit 1, and DATA or ACK with flag bit 0, as long as replies are not sent in chunks
+- an offer that is not 16 bytes or has a total of 0
+- a marked offer with the same tag as before and another total
+- DATA with a key, without a body, or with a body above 262144 bytes
+- DATA for a body of this connection before the first ACK, from another offset than the next one,
+  past the total or past the window
+- ACK above the total. After the first ACK of a connection, an ACK below the last one or above
+  what was sent
+
+Dropped, not errors: DATA for a body that is not held, is over, or was offered again on another
+connection. ACK for an id with no open request in chunks.
 
 ## Open questions
 
