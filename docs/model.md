@@ -6,7 +6,7 @@ with [musil](https://pypi.org/project/musil/). The rules they check are in
 with their rules on this page. The C core does what [chunks](#chunks) describes, the Python
 package does not yet. Nothing does what [network](#network) describes. [quorum](#quorum) is a
 design too, with its rules on this page, and nothing does it yet. So is
-[stream body](#stream-body).
+[stream body](#stream-body) and [stored queue](#stored-queue).
 
 ## request
 
@@ -637,3 +637,45 @@ The model has a body of 1 to 4 pieces, up to 3 cuts and one restart of the recei
 - How long the pieces take. A producer that cannot wait, such as a microphone, loses audio or
   needs memory when the window is full.
 - Two receivers of one body, bytes and any code.
+
+## stored queue
+
+The model is `models/stored_queue.py`: a message is stored by the sender and sent again until the
+receiver answered. Not built.
+
+### Run it
+
+```bash
+uv run python models/stored_queue.py
+```
+
+```bash
+uv run pytest -q tests/test_stored_queue_model.py
+```
+
+### Rules
+
+1. U1. The sender stores a message before it tells the program that the message is queued.
+2. U2. The message leaves the store only after the receiver answered that it ran.
+3. U3. A message without an answer is sent again, each time as a request with the same id.
+4. U4. The receiver does not run an id that it remembers. It answers it again.
+
+### What it checks
+
+The model has 1 or 2 messages. Connections can be cut, the sender can restart, and the receiver
+can forget its ids (a restart, or the end of the keep time).
+
+| Property | Statement | Fails without |
+|---|---|---|
+| Never lost | A queued message that did not run is stored, in memory or on the way. | U1, U2 |
+| Runs once | A message runs once, and once more for each time the receiver forgot at most. | U4 |
+| Arrives | Every message runs, when the faults stop. | U3 |
+
+So a message can run more than once: each time the receiver forgot its id before the sender read
+an answer. A handler of such a queue must accept that.
+
+### What it does not prove
+
+- Order. A second message can run before the first one.
+- A limit of the store, and what happens to a message that fails every time.
+- A store that loses what it said it wrote, and any code.

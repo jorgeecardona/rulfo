@@ -26,7 +26,8 @@ Planned: nothing.
 Today: one task goes to one of several workers and never runs on two of them
 ([`request_one`](server.md#one-task-for-one-of-several-workers)).
 
-Planned: a queue that stores tasks and retries them. Today no task is kept after its deadline.
+Planned: a queue that stores tasks and retries them ([model](model.md#stored-queue)). Today no
+task is kept after its deadline.
 
 ## Agents on remote machines
 
