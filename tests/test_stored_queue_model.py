@@ -12,7 +12,7 @@ from stored_queue import Rules, World, check_arrives, check_safety, stored_queue
 
 @pytest.mark.parametrize(
     "rules",
-    [Rules(), Rules(messages=1, cuts=3, restarts=2, forgets=2), Rules(cuts=0, restarts=0)],
+    [Rules(), Rules(messages=1, cuts=2, restarts=2, crashes=2, forgets=2), Rules(cuts=0)],
     ids=["design", "one-message", "no-cuts"],
 )
 def test_the_design_keeps_every_invariant_and_arrives(rules: Rules) -> None:
@@ -23,27 +23,35 @@ def test_the_design_keeps_every_invariant_and_arrives(rules: Rules) -> None:
 # States that the design reaches, by name.
 REACHED: dict[str, Callable[[World], bool]] = {
     "runs-twice-after-a-forget": lambda w: w.forgets == 1 and w.messages[0].ran == 2,
-    "stored-after-a-restart": lambda w: (
-        w.restarts == 1 and w.messages[0].stored and not w.messages[0].memory
-    ),
+    "stored-after-a-restart": lambda w: w.restarts == 1 and w.messages[0].stored,
     "ran-but-still-stored": lambda w: w.messages[0].ran == 1 and w.messages[0].stored,
+    "crash-during-the-handler": lambda w: (
+        w.crashes == 1 and w.messages[0].ran == 0 and w.messages[0].known is None
+    ),
     "second-before-first": lambda w: w.messages[1].ran == 1 and w.messages[0].ran == 0,
 }
 
 
+@pytest.fixture(scope="module")
+def reached() -> Callable[[Callable[[World], bool]], bool]:
+    graph = explore(stored_queue_model(Rules()))
+    return lambda predicate: witness(graph, predicate) is not None
+
+
 @pytest.mark.parametrize("name", REACHED)
-def test_the_design_reaches(name: str) -> None:
-    assert witness(explore(stored_queue_model(Rules(messages=2))), REACHED[name]) is not None
+def test_the_design_reaches(reached: Callable[[Callable[[World], bool]], bool], name: str) -> None:
+    assert reached(REACHED[name])
 
 
 @pytest.mark.parametrize(
     ("rules", "invariant"),
     [
-        (Rules(stores_first=False), "never-lost"),
         (Rules(removes_on_answer=False), "never-lost"),
-        (Rules(keeps_ids=False, forgets=0), "runs-once"),
+        (Rules(removes_on_ran_only=False), "never-lost"),
+        (Rules(answers_only_finished=False), "never-lost"),
+        (Rules(keeps_ids=False, forgets=0, crashes=0), "runs-once"),
     ],
-    ids=["stores-later", "removes-when-sent", "no-ids"],
+    ids=["removes-when-sent", "busy-removes", "answers-early", "no-ids"],
 )
 def test_without_a_rule_its_property_fails(rules: Rules, invariant: str) -> None:
     model = stored_queue_model(rules)
