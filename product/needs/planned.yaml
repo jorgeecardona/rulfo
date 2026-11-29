@@ -1,0 +1,66 @@
+who: developer whose processes, machines or GPUs pass messages to each other
+
+needs:
+
+  - id: RF-19
+    text: >
+      When a body is large, such as model weights, the developer can send it in one request that
+      goes on after a reconnect and lets other messages through while it is on the way.
+    sources:
+      - {kind: assumption, date: 2026-11-29, locator: "docs/model.md#chunks"}
+
+  - id: RF-20
+    text: >
+      When the developer asks several parties, such as the clients of a training round, they can
+      go on as soon as enough of them answered, and learn when that can no longer happen.
+    sources:
+      - {kind: assumption, date: 2026-11-29}
+
+  - id: RF-21
+    text: >
+      When one connection carries many messages, the developer can have a lost packet or a large
+      body delay only the message it belongs to.
+    sources:
+      - {kind: assumption, date: 2026-11-29}
+
+  - id: RF-22
+    text: >
+      When late data is worth nothing, such as live audio or video, the developer can send it so
+      that it is dropped instead of sent again.
+    sources:
+      - {kind: assumption, date: 2026-11-29, locator: "docs/model.md#network"}
+
+  - id: RF-23
+    text: >
+      When the program does not use asyncio, such as a training loop, the developer can send and
+      answer requests with calls that block.
+    sources:
+      - {kind: assumption, date: 2026-11-29}
+
+  - id: RF-24
+    text: >
+      When two processes run on one machine, the developer can pass a large block of bytes between
+      them without copying it through the connection.
+    sources:
+      - {kind: assumption, date: 2026-11-29}
+
+  - id: RF-25
+    text: >
+      When a message must reach the other side after a long absence or a restart, the developer
+      can have it stored and sent again until it is answered.
+    sources:
+      - {kind: assumption, date: 2026-11-29}
+
+  - id: RF-26
+    text: >
+      When many programs want the same events, the developer can publish an event once and each
+      subscriber of a matching topic gets it.
+    sources:
+      - {kind: assumption, date: 2026-11-29}
+
+  - id: RF-27
+    text: >
+      When many peers work together, the developer can learn which of them are alive, without one
+      server that all of them depend on.
+    sources:
+      - {kind: assumption, date: 2026-11-29}
