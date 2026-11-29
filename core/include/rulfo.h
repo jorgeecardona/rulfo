@@ -196,12 +196,15 @@ rf_status rf_frame_encode(const rf_frame *frame, uint32_t max_length, uint8_t *o
  * Read rf_next_time again after every call: a call can move it earlier.
  *
  * One rf_peer stands for one remote party and holds the ids that party sent. Every copy of an
- * id must reach the same rf_peer, over all connections and all processes of that party: a copy
- * that reaches another rf_peer runs again. An accepting side therefore finds the rf_peer of a
- * new connection by its own means, for example the authenticated name of the caller.
+ * id must reach the same store of ids, over all connections and all processes of that party: a
+ * copy that reaches another store runs again. An accepting side therefore finds the rf_peer of
+ * a new connection by its own means, for example the authenticated name of the caller. A party
+ * with several connections at a time has one rf_peer for each, and one rf_ids that they share
+ * (see "A store of ids for several peers").
  */
 
 typedef struct rf_peer rf_peer;
+typedef struct rf_ids rf_ids;
 
 typedef struct {
     uint32_t max_length;      /* largest key plus body accepted */
@@ -295,6 +298,38 @@ size_t rf_peer_size(const rf_config *config);
 /* Makes a peer in `memory`, which must be aligned as malloc aligns and stay valid while the
  * peer is used. RF_ERR_CONFIG or RF_ERR_MEMORY: `peer` is not set. */
 rf_status rf_peer_init(void *memory, size_t len, const rf_config *config, rf_peer **peer);
+
+/* ---- A store of ids for several peers -----------------------------------------------------
+ *
+ * For one remote party with several connections at a time, for example several processes with one
+ * name. Every peer of the store knows the ids that any of them took: a copy that comes to
+ * another connection does not run again, and a marked one gives RF_EV_REPEAT there.
+ *
+ * Share a store only between peers of one party. A party that sends an id of another one, marked,
+ * gets the stored replies of that request, can stop its handler with a STOP, and, when it sends
+ * the id first, makes the real request be dropped.
+ *
+ *   - Use one thread, or one lock, for all peers of a store and the store.
+ *   - Call rf_reply, rf_end and rf_refuse on the peer that brought the newest copy of the id: the
+ *     one that gave its RF_EV_REQUEST, or its last RF_EV_REPEAT. The requester reads nothing
+ *     from the older connection.
+ *   - RF_EV_FORGOT and RF_EV_REPEAT can come from any peer of the store: keep the stored replies
+ *     next to the store, not next to a peer.
+ *   - Dropping a peer keeps the ids. The store must stay valid while a peer uses it. A handler
+ *     of a dropped peer can end through another one.
+ */
+
+/* The bytes of memory a store with config->max_ids ids needs. Only max_ids, keep_ms and
+ * handshake_ms are read. 0 when one is out of range. */
+size_t rf_ids_size(const rf_config *config);
+
+/* Makes an empty store in `memory`, as rf_peer_init makes a peer. */
+rf_status rf_ids_init(void *memory, size_t len, const rf_config *config, rf_ids **ids);
+
+/* rf_peer_init for a peer that keeps its ids in `ids`. config->max_ids must be 0, and
+ * config->keep_ms the one of the store: RF_ERR_CONFIG otherwise. */
+rf_status rf_peer_init_shared(void *memory, size_t len, const rf_config *config, rf_ids *ids,
+                              rf_peer **peer);
 
 /* Starts a connection. A connection that was open is forgotten, with the watches that were kept
  * for the other party. */

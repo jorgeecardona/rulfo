@@ -585,7 +585,101 @@ static void test_no_ids_and_too_many_ids(void) {
     CHECK(rf_peer_size(&config) == 0);
 }
 
+/* Connects a peer of a shared store, or any other one, at `now` to a requester with the same
+ * clock. */
+static void open_shared(replier *r, const rf_config *config, rf_ids *ids) {
+    rf_config own = *config;
+    own.max_ids = 0;
+    size_t size = rf_peer_size(&own);
+    r->b.memory = malloc(size);
+    CHECK(r->b.memory != NULL);
+    CHECK(rf_peer_init_shared(r->b.memory, size, &own, ids, &r->b.peer) == RF_OK);
+    greet(r, 0, 0);
+}
+
+static void *open_ids(const rf_config *config, rf_ids **ids) {
+    size_t size = rf_ids_size(config);
+    CHECK(size > 0);
+    void *memory = malloc(size);
+    CHECK(memory != NULL);
+    CHECK(rf_ids_init(memory, size, config, ids) == RF_OK);
+    return memory;
+}
+
+static void test_two_peers_share_a_store(void) {
+    rf_config config;
+    rf_config_default(&config);
+    config.max_ids = 2;
+    rf_ids *ids = NULL;
+    void *memory = open_ids(&config, &ids);
+    replier one;
+    replier two;
+    open_shared(&one, &config, ids);
+    open_shared(&two, &config, ids);
+    uint8_t h[RF_HEADER_SIZE];
+
+    expect_request(&one, 1, 100, 0, 1);
+    CHECK(rf_reply(one.b.peer, id_of(1), 3, 0, h) == RF_OK);
+    /* Both are on their first connection: the store tells the two apart. */
+    CHECK(copy(&two, 1, 100, RF_REQUEST_REPEAT, 2) == RF_OK);
+    CHECK(two.event.kind == RF_EV_REPEAT && two.event.number == 1 && !two.event.ended);
+    expect_silence(&two, 1, 100, RF_REQUEST_REPEAT, 2);
+    expect_silence(&two, 1, 100, 0, 2);
+    /* The newest copy came to `two`: the rest goes through it. */
+    CHECK(rf_reply_again(two.b.peer, id_of(1), 0, 3, 0, h) == RF_OK);
+    CHECK(rf_reply(two.b.peer, id_of(1), 3, 0, h) == RF_OK && read_header(h).argument == 1);
+    CHECK(rf_end(two.b.peer, id_of(1), h) == RF_OK && read_header(h).argument == 2);
+    CHECK(rf_end(one.b.peer, id_of(1), h) == RF_ERR_STATE);
+
+    /* The places are of the store: the third id is refused on either peer. */
+    expect_request(&two, 2, 100, 0, 3);
+    CHECK(copy(&one, 3, 100, 0, 3) == RF_NEED_MORE);
+    expect_busy(&one, 3);
+    /* A refusal on another connection than the one of the copy sends nothing. */
+    CHECK(rf_refuse(one.b.peer, id_of(2), RF_END_BUSY, h) == RF_DROPPED);
+    CHECK(rf_end(two.b.peer, id_of(2), h) == RF_ERR_UNKNOWN_ID);
+
+    /* The id is forgotten once, by whichever peer is polled, and both ask to be woken. */
+    uint64_t due = 100 + config.keep_ms;
+    CHECK(rf_next_time(one.b.peer) == due && rf_next_time(two.b.peer) == due);
+    free(two.b.memory); /* the ids stay without the peer that brought them */
+    rf_poll(one.b.peer, due, &one.event);
+    CHECK(one.event.kind == RF_EV_FORGOT && one.event.id.bytes[15] == 1);
+    rf_poll(one.b.peer, due, &one.event);
+    CHECK(one.event.kind == RF_EV_NONE && rf_next_time(one.b.peer) == UINT64_MAX);
+    free(one.b.memory);
+    free(memory);
+}
+
+static void test_a_shared_store_checks_its_settings(void) {
+    rf_config config;
+    rf_config_default(&config);
+    rf_ids *ids = NULL;
+    void *memory = open_ids(&config, &ids);
+    size_t size = rf_peer_size(&config);
+    void *room = malloc(size);
+    CHECK(room != NULL);
+    rf_peer *peer = NULL;
+    CHECK(rf_peer_init_shared(room, size, &config, ids, &peer) == RF_ERR_CONFIG);
+    rf_config own = config;
+    own.max_ids = 0;
+    own.keep_ms++;
+    CHECK(rf_peer_init_shared(room, size, &own, ids, &peer) == RF_ERR_CONFIG);
+    own.keep_ms--;
+    CHECK(rf_peer_init_shared(room, 8, &own, ids, &peer) == RF_ERR_MEMORY);
+    CHECK(peer == NULL);
+    rf_ids *other = NULL;
+    CHECK(rf_ids_init(room, 8, &config, &other) == RF_ERR_MEMORY && other == NULL);
+    config.keep_ms = config.handshake_ms - 1;
+    CHECK(rf_ids_size(&config) == 0);
+    CHECK(rf_ids_init(room, size, &config, &other) == RF_ERR_CONFIG);
+    free(room);
+    free(memory);
+}
+
 int main(void) {
+    test_two_peers_share_a_store();
+    test_a_shared_store_checks_its_settings();
     for (uint32_t capacity = 1; capacity <= 9; capacity++) {
         for (uint64_t seed = 1; seed <= 4; seed++) {
             test_the_index_of_the_ids_follows_a_model(capacity, seed * 0x2545F4914F6CDD1D);
