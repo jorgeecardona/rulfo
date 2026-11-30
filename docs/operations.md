@@ -1,7 +1,8 @@
 # Operations
 
 This page lists what a program can ask rulfo to do. `request`, the link check, `latest` and
-`work` are designed and built. The bytes are in [Wire format](wire-format.md).
+`work` are designed and built. The bytes are in [Wire format](wire-format.md). Designs that you
+cannot use yet are under [Designed, not built](#designed-not-built).
 
 ## request
 
@@ -330,10 +331,23 @@ The shape that `latest` and the link check keep:
   second hop.
 - A slow watcher gets fewer values in between. There is no queue for each watcher.
 
+## Designed, not built
+
+Each design has a model with its rules. None of them is in the Python package.
+
+| Design | What it would state | State |
+|---|---|---|
+| [A request body in chunks](model.md#chunks) | A large body goes on after a reconnect and is given once. | In the C core, off by default. Replies are not sent in chunks yet. |
+| [A streamed body](model.md#stream-body) | A body is whole only at its end. The sender keeps a limited window, and a cut fails the body. | Model only. |
+| [Quorum](model.md#quorum) | The call says when enough parties completed, when that cannot happen, and what it knows of each. | Model only. |
+| [Stored queue](model.md#stored-queue) | A stored message runs at least once. | Model only. |
+| [Publish](model.md#publish) | A slow subscriber loses the oldest events and counts them. The last events can be lost without a count. | Model only. |
+| [Newest value over a lossy network](model.md#network) | The receiver ends with the last version when messages are sent again. | Model only. |
+
 ## Not built
 
-- Publish and subscribe for events with no stored value. The only promise would be that an event
-  can be lost.
+Nothing is designed for these:
+
 - Brokers, proxies, routing between machines and wildcard keys.
 - Compatibility with ZeroMQ or Zenoh.
 
