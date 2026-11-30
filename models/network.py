@@ -8,8 +8,9 @@ which property then fails.
 The network is ``musil.channels``: any message in flight can arrive next, can be dropped, and can
 arrive more than once. A message that is sent again while it is in flight is one message.
 
-A holder changes a value ``versions`` times and sends each version. A watcher keeps one version and
-answers each message with the version it has.
+A holder changes a value ``versions`` times and sends each version. It can restart, and then
+counts its versions from 0 again. A watcher keeps one version and answers each message with the
+version it has. A version is the number of the holder's start and the count within it (rule N3).
 
 Run: python models/network.py
 """
@@ -31,23 +32,33 @@ class Rules:
     - ``takes_only_higher``: the watcher takes a version only when it is higher (rule N1).
     - ``resends``: the holder sends its newest version again until the watcher answered with it
       (rule N2).
+    - ``counts_starts``: the watcher compares the number of the holder's start before the count
+      (rule N3). False compares the counts alone.
+    - ``restarts``: how often the holder can restart.
     - ``lossy``, ``duplicating``: what the network does besides reordering.
     """
 
-    versions: int = 3
+    versions: int = 2
     takes_only_higher: bool = True
     resends: bool = True
+    counts_starts: bool = True
+    restarts: int = 1
     lossy: bool = True
     duplicating: bool = True
 
 
+# The holder's start, then the count within it. A later pair is a newer version.
+type Version = tuple[int, int]
+
+
 @dataclass(frozen=True)
 class World:
-    """The holder, the watcher and the messages in flight. Version 0 is "no value yet"."""
+    """The holder, the watcher and the messages in flight. A count of 0 is "no value yet"."""
 
-    version: int = 0  # the holder's newest
-    answered: int = 0  # the highest version the holder read in an answer
-    got: int = 0  # the watcher's
+    start: int = 0  # of the holder
+    count: int = 0  # of its newest version
+    answered: Version | None = (0, 0)  # the highest it read in an answer, in this start
+    got: Version = (0, 0)  # the watcher's
     values: frozenset[object] = frozenset()  # holder to watcher
     answers: frozenset[object] = frozenset()  # watcher to holder
     went_back: bool = False
@@ -63,31 +74,47 @@ def _put_answers(w: World, answers: frozenset[object]) -> World:
 
 def _change(rules: Rules) -> Action[World]:
     def apply(w: World) -> World:
-        version = w.version + 1
-        return replace(w, version=version, values=w.values | {version})
+        count = w.count + 1
+        return replace(w, count=count, values=w.values | {(w.start, count)})
 
-    return Action("change", lambda w: w.version < rules.versions, apply, fair="weak")
+    return Action("change", lambda w: w.count < rules.versions, apply, fair="weak")
+
+
+def _restart(rules: Rules) -> Action[World]:
+    """The holder restarts: it counts from 0 and knows nothing of the watcher."""
+
+    def apply(w: World) -> World:
+        return replace(w, start=w.start + 1, count=0, answered=None)
+
+    return Action("restart", lambda w: w.start < rules.restarts, apply)
 
 
 def _resend(rules: Rules) -> Action[World]:
     def guard(w: World) -> bool:
-        return rules.resends and w.answered < w.version and w.version not in w.values
+        newest = (w.start, w.count)
+        behind = w.answered is None or w.answered < newest
+        return rules.resends and behind and newest not in w.values
 
-    return Action("resend", guard, lambda w: replace(w, values=w.values | {w.version}), fair="weak")
+    def apply(w: World) -> World:
+        return replace(w, values=w.values | {(w.start, w.count)})
+
+    return Action("resend", guard, apply, fair="weak")
 
 
 def _take(rules: Rules) -> Callable[[World, object], World]:
     def deliver(w: World, message: object) -> World:
-        version = cast("int", message)
-        taken = version > w.got or not rules.takes_only_higher
-        got = version if taken else w.got
+        version = cast("Version", message)
+        newer = version > w.got if rules.counts_starts else version[1] > w.got[1]
+        got = version if newer or not rules.takes_only_higher else w.got
         return replace(w, got=got, went_back=w.went_back or got < w.got, answers=w.answers | {got})
 
     return deliver
 
 
 def _read_answer(w: World, message: object) -> World:
-    return replace(w, answered=max(w.answered, cast("int", message)))
+    version = cast("Version", message)
+    highest = version if w.answered is None else max(w.answered, version)
+    return replace(w, answered=highest)
 
 
 def _invariants() -> dict[str, Callable[[World], bool]]:
@@ -101,8 +128,10 @@ def _invariants() -> dict[str, Callable[[World], bool]]:
 def network_model(rules: Rules | None = None) -> Model[World]:
     """One holder and one watcher of one key under ``rules``."""
     rules = rules or Rules()
-    messages = range(rules.versions + 1)
-    actions = [_change(rules), _resend(rules)]
+    messages = [
+        (start, count) for start in range(rules.restarts + 1) for count in range(rules.versions + 1)
+    ]
+    actions = [_change(rules), _restart(rules), _resend(rules)]
     actions += channel_actions(
         messages=messages,
         get=lambda w: w.values,
@@ -125,7 +154,7 @@ def network_model(rules: Rules | None = None) -> Model[World]:
         init=World(),
         actions=actions,
         invariants=_invariants(),
-        terminal=lambda w: w.version == rules.versions,
+        terminal=lambda w: w.count == rules.versions,
     )
 
 
@@ -135,9 +164,9 @@ def check_safety(rules: Rules | None = None) -> Result[World]:
 
 
 def check_arrives(rules: Rules | None = None) -> LivenessResult[World]:
-    """The watcher ends with the last version, on a network that does not lose a message for ever.
+    """After the last restart the watcher ends with the last version.
 
-    A message that is in flight again and again arrives at some point (strong fairness of each
+    It does on a network that does not lose a message for ever. A message that is in flight again and again arrives at some point (strong fairness of each
     delivery). Without that, no protocol gets anything through.
     """
     rules = rules or Rules()
@@ -145,7 +174,8 @@ def check_arrives(rules: Rules | None = None) -> LivenessResult[World]:
     deliveries = [a.name for a in model.actions or () if ":deliver:" in a.name]
     return check_liveness(
         model,
-        goal=lambda w: w.got == rules.versions,
+        goal=lambda w: w.got == (rules.restarts, rules.versions),
+        leadsto_from=lambda w: w.start == rules.restarts,
         fair=["change", "resend"],
         fair_strong=deliveries,
     )

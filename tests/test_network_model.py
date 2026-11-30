@@ -10,8 +10,14 @@ from network import Rules, check_arrives, check_safety, network_model
 
 @pytest.mark.parametrize(
     "rules",
-    [Rules(), Rules(versions=1), Rules(lossy=False), Rules(duplicating=False)],
-    ids=["all-faults", "one-version", "no-loss", "no-repeats"],
+    [
+        Rules(),
+        Rules(versions=1),
+        Rules(versions=1, restarts=2),
+        Rules(lossy=False),
+        Rules(duplicating=False),
+    ],
+    ids=["all-faults", "one-version", "two-restarts", "no-loss", "no-repeats"],
 )
 def test_the_design_keeps_every_invariant_and_arrives(rules: Rules) -> None:
     assert_ok(check_safety(rules))
@@ -20,8 +26,12 @@ def test_the_design_keeps_every_invariant_and_arrives(rules: Rules) -> None:
 
 def test_a_lost_answer_is_reached() -> None:
     graph = explore(network_model(Rules()))
-    behind = witness(graph, lambda w: w.got == 3 and w.answered < 3 and not w.answers)
+    behind = witness(graph, lambda w: w.got == (0, 2) and w.answered == (0, 0) and not w.answers)
     assert behind is not None
+
+
+def test_a_watcher_that_ignores_the_start_misses_what_a_restarted_holder_says() -> None:
+    assert not check_arrives(Rules(counts_starts=False)).ok
 
 
 def test_taking_any_version_lets_the_value_go_back() -> None:

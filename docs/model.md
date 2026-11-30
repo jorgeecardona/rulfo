@@ -523,16 +523,18 @@ uv run pytest -q tests/test_network_model.py
 1. N1. The watcher takes a version only when it is higher than the one it has. It answers each
    message with the version that it has.
 2. N2. The holder sends its newest version again until the watcher answered with it.
+3. N3. A version is the number of the holder's start, then the count within that start. A later
+   start is newer, whatever the count.
 
 ### What it checks
 
 The network is `musil.channels`: any message in flight can arrive next, can be lost, and can arrive
-more than once. The holder changes the value 1 to 3 times.
+more than once. The holder changes the value 1 or 2 times in each start, and can restart.
 
 | Property | Statement | Fails without |
 |---|---|---|
 | Never goes back | The watcher's version never gets lower. It says N1 again. | N1 |
-| Arrives | The watcher ends with the last version. | N2 |
+| Arrives | After the last restart, the watcher ends with the last version. | N2, N3 |
 
 "Arrives" holds when a message that is sent again and again arrives at some point. On a network
 that loses every message nothing arrives.
@@ -541,8 +543,8 @@ that loses every message nothing arrives.
 
 - Real time: how often the holder sends again, and how much traffic that is.
 - A network that changes bytes, and anyone who sends false messages.
-- A restart. A holder that restarts counts from 0 again, and a watcher that keeps N1 takes nothing
-  until the count passes its own. A design with datagrams needs a number for each start of a holder.
+- Where the number of a start comes from. It must be higher after each restart: a number stored
+  on disk, or a clock that never goes back.
 - A new connection, more than one key or watcher, and a value above one datagram.
 
 ## quorum
