@@ -27,6 +27,9 @@ REACHED: dict[str, Callable[[World], bool]] = {
     ),
     "told-of-a-gap": lambda w: w.subscribers[0].missed > 0,
     "lost-on-a-cut": lambda w: w.cuts == 1 and w.subscribers[0].missed == 1,
+    "told-of-the-last-events": lambda w: (
+        w.published == 4 and w.cuts == 1 and w.subscribers[0].missed == 4
+    ),
 }
 
 
@@ -39,10 +42,10 @@ def test_the_design_reaches(name: str) -> None:
     ("rules", "invariant"),
     [
         (Rules(drops_oldest=False), "bounded"),
-        (Rules(counts_numbers=False), "accounted"),
-        (Rules(empties_on_cut=False), "in-order"),
+        (Rules(resends=True), "no-number-twice"),
+        (Rules(says_newest=False), "told"),
     ],
-    ids=["keeps-everything", "counts-drops", "sends-old-again"],
+    ids=["keeps-everything", "sends-old-again", "says-nothing"],
 )
 def test_without_a_rule_its_property_fails(rules: Rules, invariant: str) -> None:
     model = publish_model(rules)

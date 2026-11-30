@@ -716,7 +716,8 @@ uv run pytest -q tests/test_publish_model.py
 1. P1. The publisher never waits for a subscriber.
 2. P2. Each subscriber has a queue of limited size. A full queue drops its oldest event.
 3. P3. Events have numbers, one after the other. A subscriber counts what it missed from them.
-4. P4. A queue lasts for one connection. Nothing of it is sent on the next one.
+4. P4. No event is sent twice. A queue lasts for one connection.
+5. P5. On each connection the publisher first says its newest number.
 
 ### What it checks
 
@@ -726,17 +727,16 @@ reading.
 | Property | Statement | Fails without |
 |---|---|---|
 | Bounded | The publisher keeps at most a queue of events for each subscriber. | P2 |
-| Accounted | Every event up to the last one received was received or counted as missed. | P3 |
-| In order | A subscriber's program gets numbers that only go up. | P4 |
+| No number twice | A subscriber's program gets no event twice. | P4 |
+| Told | When nothing is left to send, each connected subscriber knows of every event, received or missed. | P5 |
 | Goes on | Every event is published, also when a subscriber stops reading. | P1 |
 
 ### What it does not prove
 
-- Events after the last one that a subscriber received: it cannot know that it missed them until
-  the next one arrives. So an event can be lost, and nobody is told.
-- Topics, patterns of topics, a subscriber that joins late, and a publisher that restarts (its
-  numbers start again).
-- Memory in bytes, and any code.
+- A subscriber that never connects again learns nothing of what it missed.
+- A publisher that restarts (its numbers start again) and a subscriber that joins late (it would
+  count every earlier event as missed). Both need a rule before any code.
+- Topics, patterns of topics, memory in bytes, and any code.
 
 ## streams
 
@@ -757,26 +757,24 @@ uv run pytest -q tests/test_streams_model.py
 
 Today's rules take one ordered stream for granted. With several streams they need these:
 
-1. R1. The replier reads a request only after the CLOCK of the connection.
-2. R2. A STOP goes on the stream of its request. Today a STOP for an unknown id is dropped, so a
-   STOP that arrives first stops nothing.
-3. R3. A request is completed only with every reply that its END counts.
-4. R4. An END that arrives before its replies is kept. Today it is dropped, which one stream
-   allows.
+1. R1. No frame of another stream is read before the CLOCK of the connection.
+2. R2. All frames of one id in one direction go on one stream: the request and its STOP, the
+   replies and the END.
 
 ### What it checks
 
-The model has one request with two replies. CLOCK and END use one stream, the request and the
-replies another one. The requester can stop.
+The model has one request with two replies, and both sides read as today. The requester can stop.
 
 | Property | Statement | Fails without |
 |---|---|---|
-| Clock first | The replier reads a request only when it can convert its deadline. | R1 |
+| No protocol error | No connection is closed for a frame before the CLOCK. | R1 |
 | Stop holds | No handler starts after the replier read the STOP of its request. | R2 |
-| Completed is whole | A completed request has every reply. | R3 |
-| Completes | A request that nobody stops is completed. | R4 |
+| Completes | A request that nobody stops is completed. | R2 |
 
 ### What it does not prove
 
-- Cuts, reconnects and copies sent again, which the [request](#request) model checks on one stream.
-- Two requests, which stream a frame should use, PING, `latest`, and any code.
+- Cuts and reconnects. A STOP sent on a later connection has no stream of its request there: it
+  needs a rule.
+- `latest`: an UNWATCH on another stream than its WATCH can arrive first and stop nothing.
+- Chunks: DATA before its offer, or an ACK out of order, close the connection today.
+- The link check, two requests, and any code.

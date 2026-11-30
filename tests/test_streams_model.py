@@ -17,8 +17,8 @@ def test_the_design_keeps_every_invariant_and_completes() -> None:
 
 # States that the design reaches, by name.
 REACHED: dict[str, Callable[[World], bool]] = {
-    "end-before-a-reply": lambda w: w.early_end and w.got < 2,
-    "stopped-before-it-started": lambda w: w.stop_read and not w.running and w.replies == 0,
+    "request-waits-for-the-clock": lambda w: bool(w.request) and not w.clock,
+    "stopped-before-it-started": lambda w: w.stop_read and w.replies == 0 and not w.running,
     "completed": lambda w: w.completed,
 }
 
@@ -31,11 +31,10 @@ def test_the_design_reaches(name: str) -> None:
 @pytest.mark.parametrize(
     ("rules", "invariant"),
     [
-        (Rules(waits_for_clock=False), "clock-first"),
+        (Rules(waits_for_clock=False), "no-protocol-error"),
         (Rules(stop_follows=False), "stop-holds"),
-        (Rules(end_counts=False), "completed-is-whole"),
     ],
-    ids=["no-clock", "stop-overtakes", "end-overtakes"],
+    ids=["no-clock", "stop-overtakes"],
 )
 def test_without_a_rule_its_property_fails(rules: Rules, invariant: str) -> None:
     model = streams_model(rules)
@@ -48,5 +47,12 @@ def test_without_a_rule_its_property_fails(rules: Rules, invariant: str) -> None
     assert_violates(check(only), invariant=invariant)
 
 
-def test_dropping_an_early_end_leaves_a_request_that_never_completes() -> None:
-    assert not check_completes(Rules(keeps_early_end=False)).ok
+@pytest.mark.parametrize(
+    "rules",
+    [Rules(replies_follow=False), Rules(end_follows=False)],
+    ids=["reply-overtakes", "end-overtakes"],
+)
+def test_frames_of_one_id_on_two_streams_leave_a_request_that_never_completes(
+    rules: Rules,
+) -> None:
+    assert not check_completes(rules).ok

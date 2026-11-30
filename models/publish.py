@@ -24,10 +24,9 @@ class Rules:
 
     - ``waits``: the publisher waits until every queue has room (rule P1 is on when False).
     - ``drops_oldest``: a full queue drops its oldest event (P2). False keeps every event.
-    - ``counts_numbers``: a subscriber counts what it missed from the numbers of the events (P3).
-      False counts what the publisher dropped from the queue.
-    - ``empties_on_cut``: nothing of the old connection is sent on the new one (P4). False puts
-      the event that was on the way at the end of the queue.
+    - ``resends``: an event that the publisher does not know to have arrived is sent again on a
+      new connection (rule P4 is on when False).
+    - ``says_newest``: on a new connection the publisher says its newest number (P5).
     - ``cuts``: how often a connection can end.
     """
 
@@ -35,8 +34,8 @@ class Rules:
     queue: int = 2
     waits: bool = False
     drops_oldest: bool = True
-    counts_numbers: bool = True
-    empties_on_cut: bool = True
+    resends: bool = False
+    says_newest: bool = True
     cuts: int = 1
 
 
@@ -46,10 +45,12 @@ class Subscriber:
 
     up: bool = True
     queue: tuple[int, ...] = ()
+    newest: int | None = None  # the newest number, on the way before any event
     wire: int | None = None
+    unsure: int | None = None  # the last event sent, until the publisher knows that it arrived
     got: tuple[int, ...] = ()  # the numbers that its program got
+    last: int = 0  # up to this number every event was received or counted
     missed: int = 0  # how many its program was told that it missed
-    dropped: int = 0  # dropped from the queue
 
 
 @dataclass(frozen=True)
@@ -72,7 +73,7 @@ def _queued(rules: Rules, s: Subscriber, number: int) -> Subscriber:
         return s
     queue = (*s.queue, number)
     over = len(queue) > rules.queue and rules.drops_oldest
-    return replace(s, queue=queue[1:] if over else queue, dropped=s.dropped + over)
+    return replace(s, queue=queue[1:] if over else queue)
 
 
 def _publish(rules: Rules) -> Action[World]:
@@ -91,24 +92,47 @@ def _publish(rules: Rules) -> Action[World]:
 def _send(i: int) -> Action[World]:
     def guard(w: World) -> bool:
         s = w.subscribers[i]
-        return s.up and bool(s.queue) and s.wire is None
+        return s.up and bool(s.queue) and s.wire is None and s.newest is None
 
     def apply(w: World) -> World:
         s = w.subscribers[i]
-        return _put(w, i, replace(s, wire=s.queue[0], queue=s.queue[1:]))
+        return _put(w, i, replace(s, wire=s.queue[0], unsure=s.queue[0], queue=s.queue[1:]))
 
     return Action(f"send_{i}", guard, apply)
 
 
-def _take(rules: Rules, i: int) -> Action[World]:
+def _take(i: int) -> Action[World]:
     def apply(w: World) -> World:
         s = w.subscribers[i]
         number = s.wire or 0  # the guard: there is one
-        last = s.got[-1] if s.got else 0
-        missed = s.missed + number - last - 1 if rules.counts_numbers else s.dropped
-        return _put(w, i, replace(s, wire=None, got=(*s.got, number), missed=missed))
+        missed = s.missed + max(0, number - s.last - 1)
+        s = replace(s, wire=None, got=(*s.got, number), last=max(s.last, number), missed=missed)
+        return _put(w, i, s)
 
     return Action(f"take_{i}", lambda w: w.subscribers[i].wire is not None, apply)
+
+
+def _take_newest(i: int) -> Action[World]:
+    def apply(w: World) -> World:
+        s = w.subscribers[i]
+        newest = s.newest or 0  # the guard: there is one
+        missed = s.missed + max(0, newest - s.last)
+        return _put(w, i, replace(s, newest=None, last=max(s.last, newest), missed=missed))
+
+    return Action(f"newest_{i}", lambda w: w.subscribers[i].newest is not None, apply)
+
+
+def _confirm(i: int) -> Action[World]:
+    """The publisher learns that the last event arrived."""
+
+    def guard(w: World) -> bool:
+        s = w.subscribers[i]
+        return s.up and s.unsure is not None and s.wire is None
+
+    def apply(w: World) -> World:
+        return _put(w, i, replace(w.subscribers[i], unsure=None))
+
+    return Action(f"confirm_{i}", guard, apply)
 
 
 def _cut(rules: Rules, i: int) -> Action[World]:
@@ -117,18 +141,17 @@ def _cut(rules: Rules, i: int) -> Action[World]:
 
     def apply(w: World) -> World:
         s = w.subscribers[i]
-        kept: tuple[int, ...] = ()
-        if not rules.empties_on_cut and s.wire is not None:
-            kept = (*s.queue, s.wire)
-        w = _put(w, i, replace(s, up=False, wire=None, queue=kept))
-        return replace(w, cuts=w.cuts + 1)
+        kept = (s.unsure,) if rules.resends and s.unsure is not None else ()
+        s = replace(s, up=False, newest=None, wire=None, unsure=None, queue=kept)
+        return replace(_put(w, i, s), cuts=w.cuts + 1)
 
     return Action(f"cut_{i}", guard, apply)
 
 
-def _connect(i: int) -> Action[World]:
+def _connect(rules: Rules, i: int) -> Action[World]:
     def apply(w: World) -> World:
-        return _put(w, i, replace(w.subscribers[i], up=True))
+        newest = w.published if rules.says_newest and w.published else None
+        return _put(w, i, replace(w.subscribers[i], up=True, newest=newest))
 
     return Action(f"connect_{i}", lambda w: not w.subscribers[i].up, apply)
 
@@ -138,15 +161,20 @@ def _invariants(rules: Rules) -> dict[str, Callable[[World], bool]]:
         """The publisher keeps at most a queue of events for each subscriber."""
         return all(len(s.queue) <= rules.queue for s in w.subscribers)
 
-    def in_order(w: World) -> bool:
-        """A subscriber's program gets numbers that only go up."""
-        return all(list(s.got) == sorted(set(s.got)) for s in w.subscribers)
+    def no_number_twice(w: World) -> bool:
+        """A subscriber's program gets no event twice."""
+        return all(len(s.got) == len(set(s.got)) for s in w.subscribers)
 
-    def accounted(w: World) -> bool:
-        """Every event up to the last one received was received or counted as missed."""
-        return all(not s.got or len(s.got) + s.missed == s.got[-1] for s in w.subscribers)
+    def told(w: World) -> bool:
+        """When nothing is left to send, each connected subscriber knows of every event."""
+        quiet = w.published == rules.events
+        return all(
+            not (quiet and s.up and not s.queue and s.wire is None and s.newest is None)
+            or len(s.got) + s.missed == w.published
+            for s in w.subscribers
+        )
 
-    return {"bounded": bounded, "in-order": in_order, "accounted": accounted}
+    return {"bounded": bounded, "no-number-twice": no_number_twice, "told": told}
 
 
 def publish_model(rules: Rules | None = None) -> Model[World]:
@@ -155,7 +183,14 @@ def publish_model(rules: Rules | None = None) -> Model[World]:
     wait: Action[World] = Action("wait", lambda _: True, lambda w: w)
     actions = [_publish(rules), wait]
     for i in range(2):
-        actions += [_send(i), _take(rules, i), _cut(rules, i), _connect(i)]
+        actions += [
+            _send(i),
+            _take(i),
+            _take_newest(i),
+            _confirm(i),
+            _cut(rules, i),
+            _connect(rules, i),
+        ]
     return Model(
         init=World(),
         actions=actions,
@@ -173,7 +208,7 @@ def check_publishes(rules: Rules | None = None) -> LivenessResult[World]:
     return check_liveness(
         publish_model(rules),
         goal=lambda w: w.published == (rules or Rules()).events,
-        fair=["publish", "send_0", "take_0", "connect_0", "connect_1"],
+        fair=["publish", "send_0", "take_0", "newest_0", "connect_0", "connect_1"],
     )
 
 
