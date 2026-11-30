@@ -6,7 +6,7 @@ with [musil](https://pypi.org/project/musil/). The rules they check are in
 with their rules on this page. The C core does what [chunks](#chunks) describes, the Python
 package does not yet. Nothing does what [network](#network) describes. [quorum](#quorum) is a
 design too, with its rules on this page, and nothing does it yet. So is
-[stream body](#stream-body), [stored queue](#stored-queue) and [publish](#publish).
+[stream body](#stream-body), [stored queue](#stored-queue), [publish](#publish) and [streams](#streams).
 
 ## request
 
@@ -737,3 +737,46 @@ reading.
 - Topics, patterns of topics, a subscriber that joins late, and a publisher that restarts (its
   numbers start again).
 - Memory in bytes, and any code.
+
+## streams
+
+The model is `models/streams.py`: one request over two ordered streams of one connection, as QUIC
+offers them. Not built.
+
+### Run it
+
+```bash
+uv run python models/streams.py
+```
+
+```bash
+uv run pytest -q tests/test_streams_model.py
+```
+
+### Rules
+
+Today's rules take one ordered stream for granted. With several streams they need these:
+
+1. R1. The replier reads a request only after the CLOCK of the connection.
+2. R2. A STOP goes on the stream of its request. Today a STOP for an unknown id is dropped, so a
+   STOP that arrives first stops nothing.
+3. R3. A request is completed only with every reply that its END counts.
+4. R4. An END that arrives before its replies is kept. Today it is dropped, which one stream
+   allows.
+
+### What it checks
+
+The model has one request with two replies. CLOCK and END use one stream, the request and the
+replies another one. The requester can stop.
+
+| Property | Statement | Fails without |
+|---|---|---|
+| Clock first | The replier reads a request only when it can convert its deadline. | R1 |
+| Stop holds | No handler starts after the replier read the STOP of its request. | R2 |
+| Completed is whole | A completed request has every reply. | R3 |
+| Completes | A request that nobody stops is completed. | R4 |
+
+### What it does not prove
+
+- Cuts, reconnects and copies sent again, which the [request](#request) model checks on one stream.
+- Two requests, which stream a frame should use, PING, `latest`, and any code.

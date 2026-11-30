@@ -89,7 +89,7 @@ WebRTC is built for live media, and rulfo can carry the messages that set a call
 
 Planned:
 
-- Several ordered streams in one connection (QUIC).
+- Several ordered streams in one connection (QUIC, [model](model.md#streams)).
 - Data that can be lost and is never sent again ([model](model.md#network)).
 
 Not planned: audio and video compression, and smoothing of uneven arrival times.

@@ -21,7 +21,7 @@ needs:
       When one connection carries many messages, the developer can have a lost packet or a large
       body delay only the message it belongs to.
     sources:
-      - {kind: assumption, date: 2026-11-29}
+      - {kind: assumption, date: 2026-11-29, locator: "docs/model.md#streams"}
 
   - id: RF-22
     text: >
