@@ -29,6 +29,14 @@ Today: one task goes to one of several workers and never runs on two of them
 Planned: a queue that stores tasks and retries them ([model](model.md#stored-queue)). Today no
 task is kept after its deadline.
 
+## Events for many programs
+
+Today: no. Each value of `latest` replaces the one before it, so events can be skipped without a
+count.
+
+Planned: publish an event once, with a bounded queue for each subscriber that drops the oldest and
+tells how many were missed ([model](model.md#publish)).
+
 ## Agents on remote machines
 
 Today:

@@ -56,7 +56,7 @@ needs:
       When many programs want the same events, the developer can publish an event once and each
       subscriber of a matching topic gets it.
     sources:
-      - {kind: assumption, date: 2026-11-29}
+      - {kind: assumption, date: 2026-11-29, locator: "docs/model.md#publish"}
 
   - id: RF-27
     text: >

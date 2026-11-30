@@ -6,7 +6,7 @@ with [musil](https://pypi.org/project/musil/). The rules they check are in
 with their rules on this page. The C core does what [chunks](#chunks) describes, the Python
 package does not yet. Nothing does what [network](#network) describes. [quorum](#quorum) is a
 design too, with its rules on this page, and nothing does it yet. So is
-[stream body](#stream-body) and [stored queue](#stored-queue).
+[stream body](#stream-body), [stored queue](#stored-queue) and [publish](#publish).
 
 ## request
 
@@ -696,3 +696,44 @@ deadline and the keep time passed. A message that is sent again later runs again
 - Order. A second message can run before the first one.
 - A limit of the store, and what happens to a message that fails every time.
 - A store that loses what it said it wrote, and any code.
+
+## publish
+
+The model is `models/publish.py`: events that are not stored, sent to every subscriber. Not built.
+
+### Run it
+
+```bash
+uv run python models/publish.py
+```
+
+```bash
+uv run pytest -q tests/test_publish_model.py
+```
+
+### Rules
+
+1. P1. The publisher never waits for a subscriber.
+2. P2. Each subscriber has a queue of limited size. A full queue drops its oldest event.
+3. P3. Events have numbers, one after the other. A subscriber counts what it missed from them.
+4. P4. A queue lasts for one connection. Nothing of it is sent on the next one.
+
+### What it checks
+
+The model has 3 or 4 events and two subscribers. Connections can be cut, and a subscriber can stop
+reading.
+
+| Property | Statement | Fails without |
+|---|---|---|
+| Bounded | The publisher keeps at most a queue of events for each subscriber. | P2 |
+| Accounted | Every event up to the last one received was received or counted as missed. | P3 |
+| In order | A subscriber's program gets numbers that only go up. | P4 |
+| Goes on | Every event is published, also when a subscriber stops reading. | P1 |
+
+### What it does not prove
+
+- Events after the last one that a subscriber received: it cannot know that it missed them until
+  the next one arrives. So an event can be lost, and nobody is told.
+- Topics, patterns of topics, a subscriber that joins late, and a publisher that restarts (its
+  numbers start again).
+- Memory in bytes, and any code.
