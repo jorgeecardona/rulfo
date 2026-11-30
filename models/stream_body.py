@@ -4,10 +4,10 @@
 ``Rules()`` is the design. Every other value of a field switches one rule off, and a test shows
 which property then fails.
 
-The length is not known at the start. The receiver gives each piece to its program as it arrives,
-and the sender keeps a piece only until the receiver took it. So a receiver that restarts cannot
-always get the body from the start again: the body then fails. The rules are in
-``docs/model.md``.
+The length is not known at the start, the program that produces cannot wait (a microphone), and
+the receiver answers with text while the body is on the way. There is one connection and no
+resume: the sender keeps only what the receiver did not take yet, and a cut fails the body. The
+rules are in ``docs/model.md``.
 
 Run: python models/stream_body.py
 """
@@ -16,195 +16,236 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import cast
+from typing import Literal
 
 from musil import Action, LivenessResult, Model, Result, check, check_liveness
 
-REFUSE = -1  # on the way to the sender. Every other number counts pieces.
+END = -1  # on the way to the receiver: the end of the body
+ABORT = -2  # on the way to the receiver: the sender gave up
+DONE = -3  # on the way to the sender: the receiver has the whole body. Else: pieces taken.
+
+type Over = Literal["failed", "done"]
 
 
 @dataclass(frozen=True)
 class Rules:
     """Which rules are on, the sizes and the faults of a run.
 
-    - ``keeps_until_taken``: the sender keeps a piece until the receiver answered that it has it
-      (rule S4). False drops it when it is sent.
-    - ``waits_for_offset``: on a new connection the sender sends nothing before it read the
-      receiver's number (S5). False goes on after the last piece it sent.
-    - ``refuses_hole``: a receiver that lacks a piece the sender dropped refuses the body (S6).
-    - ``ends_on_last``: the body is whole when the piece marked as last arrived (S2). False takes
-      the end of a connection for the end of the body.
+    - ``fails_on_overflow``: a program that produces into a full window fails the body (S4).
+      False keeps the piece.
+    - ``ends_on_end``: the receiver takes the body for whole only at its end (S2). False takes
+      a cut for the end.
+    - ``done_on_answer``: the sender takes the body for delivered only on the answer to its end
+      (S6). False when every piece was taken.
+    - ``takes_while_text_waits``: the receiver takes pieces while the sender did not read its
+      text (S7).
+    - ``cuts``, ``aborts``: how often each can happen. ``deadline``: whether it passes.
     """
 
     pieces: int = 3
     window: int = 2
-    keeps_until_taken: bool = True
-    waits_for_offset: bool = True
-    refuses_hole: bool = True
-    ends_on_last: bool = True
-    cuts: int = 2
-    restarts: int = 1
-
-
-@dataclass(frozen=True)
-class Frame:
-    """A frame to the receiver: an offer, or a piece. ``number`` is its place in the body."""
-
-    offer: bool
-    number: int  # of an offer: the first piece that the sender still has
+    fails_on_overflow: bool = True
+    ends_on_end: bool = True
+    done_on_answer: bool = True
+    takes_while_text_waits: bool = True
+    cuts: int = 1
+    aborts: int = 1
+    deadline: bool = True
 
 
 @dataclass(frozen=True)
 class World:
-    """The sender, the receiver and the connection."""
+    """The sender, the receiver and the one connection."""
 
-    up: bool = False
-    forward: tuple[Frame, ...] = ()
-    back: tuple[int, ...] = ()
+    up: bool = True
+    forward: tuple[int, ...] = ()  # numbers of pieces, END or ABORT
+    back: tuple[int, ...] = ()  # numbers of pieces taken, or DONE
     # the sender
     produced: int = 0
-    first: int = 0  # the first piece it still has
-    offered: bool = False  # on this connection
-    next: int | None = None  # the next piece to send. None: not known on this connection
-    sent: int = 0  # pieces it ever sent
-    failed: bool = False
+    taken: int = 0  # pieces that the sender knows were taken: it dropped them
+    sent: int = 0
+    finished: bool = False  # the program ended the body
+    end_sent: bool = False
+    sender: Over | None = None
     # the receiver
-    got: int = 0  # pieces its program has, from the first one
-    whole: bool = False  # its program was told that the body is complete
-    # what happened
+    got: int = 0
+    whole: bool = False
+    failed: bool = False
+    text: bool = False  # a reply that the sender did not read yet
+    # faults
     cuts: int = 0
-    restarts: int = 0
-    hole: bool = False  # a piece arrived that was not the next one
+    aborts: int = 0
 
 
-def _ended(rules: Rules, w: World) -> World:
-    whole = w.whole or (not rules.ends_on_last and w.got > 0)
-    return replace(w, up=False, forward=(), back=(), offered=False, next=None, whole=whole)
-
-
-def _cut(rules: Rules) -> Action[World]:
-    def guard(w: World) -> bool:
-        return w.up and w.cuts < rules.cuts
-
-    return Action("cut", guard, lambda w: replace(_ended(rules, w), cuts=w.cuts + 1))
-
-
-def _restart(rules: Rules) -> Action[World]:
-    """The receiver restarts: its program starts again with nothing."""
-
-    def apply(w: World) -> World:
-        return replace(_ended(rules, w), got=0, whole=False, restarts=w.restarts + 1)
-
-    return Action("restart", lambda w: w.restarts < rules.restarts, apply)
+def _give_up(w: World) -> World:
+    """The sender's body fails, and it tells the receiver when it can (S5)."""
+    forward = (*w.forward, ABORT) if w.up else w.forward
+    return replace(w, sender="failed", forward=forward)
 
 
 def _produce(rules: Rules) -> Action[World]:
-    """The program produces a piece. It waits while the window is full (rule S7)."""
-
     def guard(w: World) -> bool:
-        return not w.failed and w.produced < rules.pieces and w.produced - w.first < rules.window
-
-    return Action("produce", guard, lambda w: replace(w, produced=w.produced + 1), fair="weak")
-
-
-def _offer(rules: Rules) -> Action[World]:
-    def apply(w: World) -> World:
-        start = None if rules.waits_for_offset else w.sent
-        offer = Frame(offer=True, number=w.first)
-        return replace(w, offered=True, next=start, forward=(*w.forward, offer))
-
-    def guard(w: World) -> bool:
-        return w.up and not w.offered and not w.failed
-
-    return Action("offer", guard, apply, fair="weak")
-
-
-def _send(rules: Rules) -> Action[World]:
-    def guard(w: World) -> bool:
-        return w.up and not w.failed and w.next is not None and w.next < w.produced
+        return w.sender is None and not w.finished and w.produced < rules.pieces
 
     def apply(w: World) -> World:
-        number = cast("int", w.next)  # the guard: it is known
-        first = w.first if rules.keeps_until_taken else max(w.first, number + 1)
-        return replace(
-            w,
-            forward=(*w.forward, Frame(offer=False, number=number)),
-            next=number + 1,
-            sent=max(w.sent, number + 1),
-            first=first,
-        )
+        if w.produced - w.taken >= rules.window and rules.fails_on_overflow:
+            return _give_up(w)
+        return replace(w, produced=w.produced + 1)
+
+    return Action("produce", guard, apply, fair="weak")
+
+
+def _finish() -> Action[World]:
+    def guard(w: World) -> bool:
+        return w.sender is None and not w.finished
+
+    return Action("finish", guard, lambda w: replace(w, finished=True), fair="weak")
+
+
+def _send() -> Action[World]:
+    def guard(w: World) -> bool:
+        return w.up and w.sender is None and w.sent < w.produced
+
+    def apply(w: World) -> World:
+        return replace(w, forward=(*w.forward, w.sent), sent=w.sent + 1)
 
     return Action("send", guard, apply, fair="weak")
 
 
-def _receive(rules: Rules) -> Action[World]:
+def _send_end() -> Action[World]:
+    def guard(w: World) -> bool:
+        ready = w.finished and w.sent == w.produced and not w.end_sent
+        return w.up and w.sender is None and ready
+
+    def apply(w: World) -> World:
+        return replace(w, forward=(*w.forward, END), end_sent=True)
+
+    return Action("send_end", guard, apply, fair="weak")
+
+
+def _take(rules: Rules) -> Action[World]:
+    def guard(w: World) -> bool:
+        ready = rules.takes_while_text_waits or not w.text
+        return w.up and bool(w.forward) and ready
+
     def apply(w: World) -> World:
         frame, rest = w.forward[0], w.forward[1:]
         w = replace(w, forward=rest)
-        if frame.offer:
-            if rules.refuses_hole and w.got < frame.number:
-                return replace(w, back=(*w.back, REFUSE))
-        elif frame.number == w.got:
-            got = w.got + 1
-            w = replace(w, got=got, whole=w.whole or got == rules.pieces)
-        else:
-            w = replace(w, hole=True)
-        return replace(w, back=(*w.back, w.got))
+        if w.failed:
+            return w
+        if frame == ABORT:
+            return replace(w, failed=True)
+        if frame == END:
+            return replace(w, whole=True, back=(*w.back, DONE))
+        return replace(w, got=w.got + 1, text=True, back=(*w.back, w.got + 1))
 
-    return Action("receive", lambda w: w.up and bool(w.forward), apply, fair="weak")
+    return Action("take", guard, apply, fair="weak")
 
 
 def _read(rules: Rules) -> Action[World]:
     def apply(w: World) -> World:
         number, rest = w.back[0], w.back[1:]
-        if number == REFUSE:
-            return replace(w, back=rest, failed=True)
-        # The first number on a connection says where to go on, and the sender has no piece
-        # before ``first``.
-        start = max(number, w.first) if w.next is None and w.offered else w.next
-        first = max(w.first, number) if rules.keeps_until_taken else w.first
-        return replace(w, back=rest, next=start, first=first)
+        w = replace(w, back=rest)
+        if w.sender is not None:
+            return w
+        if number == DONE:
+            return replace(w, sender="done")
+        w = replace(w, taken=number)
+        every = w.finished and w.taken == w.produced
+        return replace(w, sender="done") if every and not rules.done_on_answer else w
 
     return Action("read", lambda w: w.up and bool(w.back), apply, fair="weak")
 
 
+def _read_text() -> Action[World]:
+    """The program of the sender reads the text. It can take any time: not fair."""
+    return Action("read_text", lambda w: w.up and w.text, lambda w: replace(w, text=False))
+
+
+def _cut(rules: Rules) -> Action[World]:
+    def apply(w: World) -> World:
+        whole = w.whole or (not rules.ends_on_end and w.got > 0)
+        return replace(
+            w,
+            up=False,
+            forward=(),
+            back=(),
+            cuts=w.cuts + 1,
+            sender=w.sender or "failed",
+            whole=whole,
+            failed=w.failed or not whole,
+        )
+
+    return Action("cut", lambda w: w.up and w.cuts < rules.cuts, apply)
+
+
+def _abort(rules: Rules) -> Action[World]:
+    def guard(w: World) -> bool:
+        return w.sender is None and w.aborts < rules.aborts
+
+    return Action("abort", guard, lambda w: replace(_give_up(w), aborts=w.aborts + 1))
+
+
+def _sender_deadline(rules: Rules) -> Action[World]:
+    def guard(w: World) -> bool:
+        return rules.deadline and w.sender is None
+
+    return Action("sender_deadline", guard, lambda w: replace(w, sender="failed"))
+
+
+def _receiver_deadline(rules: Rules) -> Action[World]:
+    def guard(w: World) -> bool:
+        return rules.deadline and not w.whole and not w.failed
+
+    return Action("receiver_deadline", guard, lambda w: replace(w, failed=True))
+
+
+def _wait() -> Action[World]:
+    """Nothing happens. A run can do this for ever, unless a fair action can happen.
+
+    Without it the liveness check passes a state in which only unfair actions can happen: it
+    has no cycle there to report.
+    """
+    return Action("wait", lambda _: True, lambda w: w)
+
+
 def _invariants(rules: Rules) -> dict[str, Callable[[World], bool]]:
-    def no_hole(w: World) -> bool:
-        """Each piece that arrives is the next one for the receiver's program."""
-        return not w.hole
+    def bounded(w: World) -> bool:
+        """The sender keeps at most a window of pieces."""
+        return w.produced - w.taken <= rules.window
 
     def whole_is_whole(w: World) -> bool:
-        """A body that the program takes for complete has every piece."""
-        return not w.whole or w.got == rules.pieces
+        """A body that the receiver takes for whole has every piece of an ended body."""
+        return not w.whole or (w.finished and w.got == w.produced)
 
-    def fails_only_after_restart(w: World) -> bool:
-        """A body fails only when a receiver restarted."""
-        return not w.failed or w.restarts > 0
+    def done_is_true(w: World) -> bool:
+        """A body that the sender takes for delivered is whole at the receiver."""
+        return w.sender != "done" or w.whole
 
-    return {
-        "no-hole": no_hole,
-        "whole-is-whole": whole_is_whole,
-        "fails-only-after-restart": fails_only_after_restart,
-    }
+    return {"bounded": bounded, "whole-is-whole": whole_is_whole, "done-is-true": done_is_true}
 
 
 def stream_body_model(rules: Rules | None = None) -> Model[World]:
-    """One body, one sender and one receiver under ``rules``."""
+    """One body, one sender, one receiver and one connection under ``rules``."""
     rules = rules or Rules()
     return Model(
         init=World(),
         actions=[
-            Action("connect", lambda w: not w.up, lambda w: replace(w, up=True), fair="weak"),
-            _cut(rules),
-            _restart(rules),
             _produce(rules),
-            _offer(rules),
-            _send(rules),
-            _receive(rules),
+            _finish(),
+            _send(),
+            _send_end(),
+            _take(rules),
             _read(rules),
+            _read_text(),
+            _cut(rules),
+            _abort(rules),
+            _sender_deadline(rules),
+            _receiver_deadline(rules),
+            _wait(),
         ],
         invariants=_invariants(rules),
-        terminal=lambda w: w.whole or w.failed,
+        terminal=lambda w: w.sender is not None or w.whole or w.failed,
     )
 
 
@@ -214,18 +255,34 @@ def check_safety(rules: Rules | None = None) -> Result[World]:
 
 
 def check_arrives(rules: Rules | None = None) -> LivenessResult[World]:
-    """The program gets the whole body, when the receiver does not restart and cuts stop."""
-    rules = replace(rules or Rules(), restarts=0)
-    own = ["connect", "produce", "offer", "send", "receive", "read"]
+    """The whole body arrives, when nothing fails it and the window holds all of it.
+
+    The sender's program never has to read the text for that.
+    """
+    rules = rules or Rules()
+    rules = replace(rules, window=rules.pieces, cuts=0, aborts=0, deadline=False)
+    own = ["produce", "finish", "send", "send_end", "take", "read"]
     return check_liveness(stream_body_model(rules), goal=lambda w: w.whole, fair=own)
+
+
+def check_receiver_ends(rules: Rules | None = None) -> LivenessResult[World]:
+    """The receiver does not wait for ever: its body ends whole or failed."""
+    return check_liveness(
+        stream_body_model(rules),
+        goal=lambda w: w.whole or w.failed,
+        fair=["receiver_deadline"],
+    )
 
 
 def main() -> int:
     print("=== safety: 3 pieces, window 2 ===")
     print(check_safety())
 
-    print("\n=== the program gets the whole body ===")
+    print("\n=== the whole body arrives ===")
     print(check_arrives())
+
+    print("\n=== the receiver ends ===")
+    print(check_receiver_ends())
     return 0
 
 

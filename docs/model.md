@@ -601,7 +601,10 @@ their answers did not arrive.
 ## stream body
 
 The model is `models/stream_body.py`: a body that is still being produced, such as live audio,
-sent piece by piece. Not built.
+sent piece by piece, with text coming back while it is sent. Not built.
+
+It has one connection and no resume. Its first use is a recording on one machine: the microphone
+cannot wait, and a lost connection means that one of the two programs ended.
 
 ### Run it
 
@@ -615,34 +618,37 @@ uv run pytest -q tests/test_stream_body_model.py
 
 ### Rules
 
-1. S1. The offer says that the length is not known, and which piece is the first that the sender
-   still has.
-2. S2. The receiver gives each piece to its program as it arrives. The body is complete when the
-   piece marked as last arrived. The last piece can be empty.
-3. S3. The receiver answers the offer, and each piece, with the number of pieces it has taken.
-4. S4. The sender keeps a piece until the receiver answered that it took it.
-5. S5. The sender sends nothing on a new connection before it read that number. It goes on there.
-6. S6. A receiver that lacks a piece that the sender dropped refuses the body, which fails.
-7. S7. The program waits to produce while the sender keeps a window of pieces.
+1. S1. The length is not known. The end of the body is a frame of its own.
+2. S2. The receiver gives each piece to its program as it arrives. The body is whole only when the
+   end arrived.
+3. S3. The receiver answers each piece with the number of pieces it took, and the end with "done".
+4. S4. The sender keeps only the pieces that were not taken, at most a window of them. A program
+   that produces into a full window fails the body.
+5. S5. A cut, an overflow and a stop fail the body. A sender that gives up says so when it can.
+6. S6. The sender takes the body for delivered only on "done".
+7. S7. The receiver takes pieces also while the sender did not read its text.
+8. S8. Each side has a deadline.
 
 ### What it checks
 
-The model has a body of 1 to 4 pieces, up to 3 cuts and one restart of the receiver.
+The model has a body of 1 to 4 pieces, one cut, one stop and the deadline of each side.
 
 | Property | Statement | Fails without |
 |---|---|---|
-| No hole | Each piece that arrives is the next one for the receiver's program. | S5, S6 |
-| Whole is whole | A body taken for complete has every piece. | S2 |
-| Fails only after a restart | Without a restart of the receiver, no body fails. | S4 |
-| Arrives | The whole body arrives, without a restart and when cuts stop. | |
+| Bounded | The sender keeps at most a window of pieces. | S4 |
+| Whole is whole | A body taken for whole has every piece of an ended body. | S2 |
+| Done is true | A body that the sender takes for delivered is whole. | S6 |
+| Arrives | The whole body arrives when the window holds it, also if the text is never read. | S7 |
+| Receiver ends | The receiver's body ends, whole or failed. | S8 |
+
+The tests also show that the receiver can have the whole body while the sender takes it for
+failed: the answer did not arrive in time.
 
 ### What it does not prove
 
-- Replies while the body is on the way, the deadline, a refusal and a STOP. The
-  [chunks](#chunks) model has the last three for a body of known length.
-- How long the pieces take. A producer that cannot wait, such as a microphone, loses audio or
-  needs memory when the window is full.
-- Two receivers of one body, bytes and any code.
+- How fast the pieces are produced and taken: so how large the window must be.
+- How much memory the text takes when nobody reads it.
+- Two bodies on one connection, bytes and any code.
 
 ## stored queue
 
