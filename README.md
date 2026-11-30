@@ -12,6 +12,7 @@
 
 <p align="center">
   <a href="https://cardona-oss.gitlab.io/rulfo/quickstart/">Quickstart</a> ·
+  <a href="https://cardona-oss.gitlab.io/rulfo/use-cases/">Use cases</a> ·
   <a href="https://cardona-oss.gitlab.io/rulfo/python/">Guide</a> ·
   <a href="https://cardona-oss.gitlab.io/rulfo/operations/">Operations</a> ·
   <a href="https://cardona-oss.gitlab.io/rulfo/model/">Model</a> ·
@@ -33,7 +34,7 @@ what happened to each request: it ran, it did not run, or that is unknown.
 
 A side can also hold the newest value of a key, and the other side watches it (`latest`).
 
-Status: early. `request`, the link check and `latest` are built, and the API can change.
+Status: early. `request`, the link check, `latest` and `work` are built, and the API can change.
 
 ## Install
 
@@ -188,8 +189,8 @@ schema, or a language other than Python. rulfo has none of them.
 - A replier that restarts forgets the ids it ran. A request that is still open runs again, and
   the handler sees `request.repeat` as true.
 - `request` keeps all replies in memory until the outcome.
-- Cancelling the task that awaits `request` cancels the handler on the other side only when
-  there is a connection at that moment. Nothing says whether it was cancelled.
+- Cancelling the task that awaits `request` cancels the handler on the other side, when a
+  connection exists then or before the deadline. Nothing says whether it was cancelled.
 - The model covers small cases only. [Model](https://cardona-oss.gitlab.io/rulfo/model/) lists
   what it proves and what it does not.
 
@@ -198,6 +199,8 @@ schema, or a language other than Python. rulfo has none of them.
 - Documentation: <https://cardona-oss.gitlab.io/rulfo/>
 - [Quickstart](https://cardona-oss.gitlab.io/rulfo/quickstart/): a server and a client as two
   processes, and what a client gets when the server stops during a request
+- [Use cases](https://cardona-oss.gitlab.io/rulfo/use-cases/): what works today for each case,
+  and what is only planned
 - Guide: [Peer](https://cardona-oss.gitlab.io/rulfo/python/),
   [Latest value](https://cardona-oss.gitlab.io/rulfo/latest/),
   [Server](https://cardona-oss.gitlab.io/rulfo/server/),
