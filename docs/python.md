@@ -3,10 +3,6 @@
 Use `rulfo.Peer` on asyncio to send requests and to answer them over one connection. The rules
 behind it are in [Operations](operations.md), and every name is in the [API reference](api.md).
 
-Linux and macOS with CPython 3.12 or later. Free-threaded Python is not supported. There are
-wheels for Linux (x86_64 and aarch64) and macOS. Other machines build the package from source,
-with a C compiler.
-
 Blocks with a file name above them are complete programs from
 [`examples/`](https://gitlab.com/cardona-oss/rulfo/-/tree/main/examples): a test runs each one.
 The other blocks are fragments. They go inside an `async def`, after `import rulfo`, with `peer`
@@ -229,9 +225,10 @@ its own record when it is true.
 `Peer.request` makes a new id each time. To let another process finish a request, choose the id
 and the deadline yourself, store them, and send them with `request_copy`.
 
-All the processes read one clock, in milliseconds (rule 14 in [Operations](operations.md)). The
-default clock of a `Peer` belongs to one machine and starts at its boot. For processes on one
-machine, the wall clock works while nobody sets it back:
+All the processes read one clock, in milliseconds
+([rule 14 of `request`](operations.md#request)). The default clock of a `Peer` belongs to one
+machine and starts at its boot. For processes on one machine, the wall clock works while nobody
+sets it back:
 
 ```python
 --8<-- "examples/takeover.py:clock"

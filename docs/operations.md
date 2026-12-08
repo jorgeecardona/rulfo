@@ -310,7 +310,7 @@ Limits:
 - A refusal that is lost with its connection ends the call `expired`, although nothing ran.
 - A worker that takes no more bytes keeps the call waiting: the next one is not tried.
 
-## Planned and not planned
+## What is built
 
 `request`, the link check, `latest` and `work` are built. A rule is written and checked in a
 model before its code.
@@ -324,26 +324,9 @@ model before its code.
 | Who is connected | [`presence_key`](server.md#who-is-connected) of `Server`, built | A `latest` value with the names that have a connection. |
 | A task for one of several workers (PUSH/PULL) | [`work`](#work), built | A task runs on at most one worker. It is not queued and not kept after its deadline. |
 
-The shape that `latest` and the link check keep:
-
-- One wire protocol. Each addition has its own capability bit.
-- One connection between two parties. Each side holds its own values: there is no broker and no
-  second hop.
-- A slow watcher gets fewer values in between. There is no queue for each watcher.
-
 ## Designed, not built
 
-Each design has a model with its rules. None of them is in the Python package.
-
-| Design | What it would state | State |
-|---|---|---|
-| [A request body in chunks](model.md#chunks) | A large body goes on after a reconnect and is given once. | In the C core, off by default. Replies are not sent in chunks yet. |
-| [A streamed body](model.md#stream-body) | A body is whole only at its end. The sender keeps a limited window, and a cut fails the body. | Model only. |
-| [Quorum](model.md#quorum) | The call says when enough parties completed, when that cannot happen, and what it knows of each. | Model only. |
-| [Stored queue](model.md#stored-queue) | A stored message runs at least once. | Model only. |
-| [Publish](model.md#publish) | A slow subscriber loses the oldest events and counts them. | Model only. |
-| [Several streams in one connection](model.md#streams) | The rules of a request hold when frames of two streams arrive in any order. | Model only. |
-| [Newest value over a lossy network](model.md#network) | The receiver ends with the last version when messages are sent again. | Model only. |
+Rules that you cannot use yet are in [Designs, not built](designs.md).
 
 ## Not built
 

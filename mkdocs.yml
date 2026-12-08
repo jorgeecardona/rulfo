@@ -80,6 +80,7 @@ plugins:
         Guide:
           - index.md
           - quickstart.md
+          - use-cases.md
           - python.md
           - latest.md
           - server.md
@@ -90,6 +91,7 @@ plugins:
           - operations.md
           - wire-format.md
           - model.md
+          - designs.md
         API reference:
           - api.md
 
@@ -108,5 +110,6 @@ nav:
     - Operations: operations.md
     - Wire format: wire-format.md
     - Model: model.md
+    - Designs, not built: designs.md
   - API reference: api.md
   - Changelog: changelog.md

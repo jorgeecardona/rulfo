@@ -9,7 +9,7 @@ Every exception of rulfo is a subclass of `rulfo.RulfoError`.
 
 | Exception | Raised by | When | What to do |
 |---|---|---|---|
-| `rulfo.PeerClosed` | `request`, `request_copy`, `wait_connected`, `serve`, `watch`, `Watch.get`, the loop over a `Watch` | `aclose` was called. A request or a watch that was open at that time fails with it too. | Stop using this `Peer` or `Server`. End the reconnect loop. |
+| `rulfo.PeerClosed` | `request`, `request_copy`, `request_one`, `stream` and the loop over a `Stream`, `wait_connected`, `serve`, `watch`, `Watch.get`, the loop over a `Watch` | `aclose` was called. A request or a watch that was open at that time fails with it too. | Stop using this `Peer` or `Server`. End the reconnect loop. |
 | `rulfo.ProtocolError` | `serve` | The other side sent bytes that are not rulfo, or the handshake took longer than `Config.handshake`. | Connect again after a wait. `error.status` names the cause. If it repeats, the other side is not rulfo, or the two sides differ in `max_length`. |
 | `rulfo.Silent` | `serve` | Nothing arrived for longer than the silence limit: the network drops the bytes, the other side died, or it did not run for that long. | Connect again after a wait. Open requests stay open until their deadline. It is a `ProtocolError`, so catch it first. |
 | `rulfo.Overloaded` | `serve` | The other side reads too little of what this side sends. | Connect again after a wait. |
@@ -19,7 +19,7 @@ Every exception of rulfo is a subclass of `rulfo.RulfoError`.
 | `ValueError` | `Result.one()` | The request completed with no reply, or with more than one. | Read `result.replies`. |
 | `rulfo.StreamStalled` | the loop over a `Stream` | The queue was full and the program did not keep up: see [Peer](python.md#replies-as-they-arrive). The request was dropped. | Take replies faster, or do slow work outside the loop. Send it as a new request only if it may run twice. |
 | `RuntimeError` | the loop over a `Stream` | The `async with` block of the stream has ended. | Read the replies inside the block. |
-| `rulfo.CallError` | `request_copy` | The call is not valid now. | Read `error.status`. `RF_ERR_STATE`: this `Peer` already waits for this id. |
+| `rulfo.CallError` | `request_copy` | The call is not valid now. | Read `error.status`. `RF_ERR_STATE`: this `Peer` already waits for this id, or `sent_before` is true and the other side does not drop repeated ids. |
 | `rulfo.CallError` | `watch`, `Watch.get`, the loop over a `Watch` | The watch cannot give a value: refused, closed, too many, or the other side holds no values. | See the table in [Latest value](latest.md#errors). |
 | `RuntimeError` | `put`, `remove` | This `Peer` or `Server` has no store. | Pass `store=rulfo.Store()`. |
 | `ValueError` | `request`, `request_copy` | An empty key, a timeout that is not above 0, a key plus body above `max_length`, an id that is not 16 bytes. | Fix the call. |

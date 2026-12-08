@@ -1,6 +1,7 @@
 <h1 align="center">rulfo</h1>
 
-<p align="center"><strong>Request and reply between processes for asyncio: every request has a deadline, gets zero, one or many replies, and ends with one of four outcomes.</strong></p>
+<p align="center"><strong>Request and reply between processes for asyncio: every request
+has a deadline, gets zero, one or many replies, and ends with one of four outcomes.</strong></p>
 
 <p align="center">
   <a href="https://pypi.org/project/rulfo/"><img alt="PyPI" src="https://img.shields.io/pypi/v/rulfo?style=flat-square"></a>
@@ -175,7 +176,7 @@ schema, or a language other than Python. rulfo has none of them.
   [Transports](https://cardona-oss.gitlab.io/rulfo/transports/).
 - `rulfo.PeerState`: the same logic without I/O and without a clock, for another event loop.
 - The rules are checked with a [musil](https://pypi.org/project/musil/) model. A test replays
-  20000 random runs of that model on the library.
+  28000 random runs of that model on the library.
 
 ## Limits
 
@@ -200,7 +201,7 @@ schema, or a language other than Python. rulfo has none of them.
 - [Quickstart](https://cardona-oss.gitlab.io/rulfo/quickstart/): a server and a client as two
   processes, and what a client gets when the server stops during a request
 - [Use cases](https://cardona-oss.gitlab.io/rulfo/use-cases/): what works today for each case,
-  and what is only planned
+  what is designed and what is an idea
 - Guide: [Peer](https://cardona-oss.gitlab.io/rulfo/python/),
   [Latest value](https://cardona-oss.gitlab.io/rulfo/latest/),
   [Server](https://cardona-oss.gitlab.io/rulfo/server/),

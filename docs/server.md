@@ -87,8 +87,8 @@ A server with a store adds 2 KB for each client: 32 bytes for each of `max_watch
 [Limits and waiting](python.md#limits-and-waiting).
 
 The server drops the `Peer` of a name that has no connection, no open request, no open
-`Watch` of the server, no running handler and no kept id. It looks for them each time a connection arrives. A name keeps its ids
-for `keep` (60 s) after the deadline of its last request.
+`Watch` of the server, no running handler and no kept id. It looks for them each time a
+connection arrives. A name keeps its ids for `keep` (60 s) after the deadline of its last request.
 
 ## Shut down
 
@@ -104,8 +104,8 @@ Stop in this order:
 3. `listener.wait_closed()` waits until every call of `accept` returned. Before step 2 it waits
    until every client goes away.
 
-After `aclose`, `request`, `request_copy` and `serve` raise `PeerClosed`. If the call of `aclose`
-is cancelled, call it again.
+After `aclose`, `request`, `request_copy`, `request_one`, `stream`, `watch` and `serve` raise
+`PeerClosed`. If the call of `aclose` is cancelled, call it again.
 
 `aclose` closes every connection and cancels every handler before it waits. A handler that is slow
 to stop delays the return of `aclose`, and no other client.

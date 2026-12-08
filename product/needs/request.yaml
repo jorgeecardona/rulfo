@@ -164,5 +164,5 @@ needs:
         who: jorge
         date: 2026-11-29
         quote: "open the rulfo need for streamed bodies"
-      - {kind: secondary, date: 2026-11-29, locator: "docs/model.md#chunks"}
+      - {kind: secondary, date: 2026-11-29, locator: "docs/designs.md#chunks"}
 

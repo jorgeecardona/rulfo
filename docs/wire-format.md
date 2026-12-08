@@ -42,7 +42,7 @@ A new kind or flag gets its own capability bit.
 
 - A peer sends it only after it read a preface that has the bit.
 - A peer ignores capability bits that it does not know.
-- Everything on this page is part of version 1 and needs no bit, the busy flag of END included.
+- The preface, REQUEST, REPLY, END and CLOCK need no bit, the busy flag of END included.
 
 ## Frame
 
@@ -149,8 +149,7 @@ is above `Config.max_value` of the watcher.
 | `0x12` | UNWATCH | watcher | no | `0` | none |
 
 The id of all three is the watch id. WATCH and UNWATCH have no body. The body of VALUE is the
-value. The reserved kinds become `0x15` to `0x3F`,
-after the two of [chunks](#chunks).
+value.
 
 A VALUE needs no capability bit of the watcher. A holder sends it only for an id that it read in a
 WATCH on this connection, so a peer that never sends a WATCH never gets one.
@@ -173,10 +172,12 @@ An id is no longer watched after its UNWATCH, after a refused VALUE and when the
 
 ## chunks
 
-A request body of any length goes in pieces, and the transfer goes on after a reconnect. Other
-frames can go between the pieces. The rules are in the [model](model.md#chunks).
+C core only: the Python package does not send or accept these frames.
 
-Only the C core does this, with its `max_bodies` setting, which is 0 by default. The Python
+A request body of any length goes in pieces, and the transfer goes on after a reconnect. Other
+frames can go between the pieces. The rules are in the [design](designs.md#chunks).
+
+The C core does this with its `max_bodies` setting, which is 0 by default. The Python
 package announces no bit 4. Replies are not sent in chunks yet.
 
 Both prefaces need bit 4 before a side sends anything of this section.

@@ -7,28 +7,28 @@ needs:
       When a body is large, such as model weights, the developer can send it in one request that
       goes on after a reconnect and lets other messages through while it is on the way.
     sources:
-      - {kind: assumption, date: 2026-11-29, locator: "docs/model.md#chunks"}
+      - {kind: assumption, date: 2026-11-29, locator: "docs/designs.md#chunks"}
 
   - id: RF-20
     text: >
       When the developer asks several parties, such as the clients of a training round, they can
       go on as soon as enough of them answered, and learn when that can no longer happen.
     sources:
-      - {kind: assumption, date: 2026-11-29, locator: "docs/model.md#quorum"}
+      - {kind: assumption, date: 2026-11-29, locator: "docs/designs.md#quorum"}
 
   - id: RF-21
     text: >
       When one connection carries many messages, the developer can have a lost packet or a large
       body delay only the message it belongs to.
     sources:
-      - {kind: assumption, date: 2026-11-29, locator: "docs/model.md#streams"}
+      - {kind: assumption, date: 2026-11-29, locator: "docs/designs.md#streams"}
 
   - id: RF-22
     text: >
       When late data is worth nothing, such as live audio or video, the developer can send it so
       that it is dropped instead of sent again.
     sources:
-      - {kind: assumption, date: 2026-11-29, locator: "docs/model.md#network"}
+      - {kind: assumption, date: 2026-11-29, locator: "docs/designs.md#network"}
 
   - id: RF-23
     text: >
@@ -49,14 +49,14 @@ needs:
       When a message must reach the other side after a long absence or a restart, the developer
       can have it stored and sent again until it is answered.
     sources:
-      - {kind: assumption, date: 2026-11-29, locator: "docs/model.md#stored-queue"}
+      - {kind: assumption, date: 2026-11-29, locator: "docs/designs.md#stored-queue"}
 
   - id: RF-26
     text: >
       When many programs want the same events, the developer can publish an event once and each
       subscriber of a matching topic gets it.
     sources:
-      - {kind: assumption, date: 2026-11-29, locator: "docs/model.md#publish"}
+      - {kind: assumption, date: 2026-11-29, locator: "docs/designs.md#publish"}
 
   - id: RF-27
     text: >

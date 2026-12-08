@@ -155,7 +155,8 @@ What else to know:
 - Versions are for the whole store. A program that passes its own versions cannot use a lower
   one for another key.
 - Nobody tells the holder who watches. There is no "last watcher left" event.
-- Wildcards and events with no stored value are [not built](operations.md#not-built).
+- Wildcard keys are [not built](operations.md#not-built).
+- Events with no stored value are [designed, not built](designs.md#publish).
 
 ## Without asyncio
 

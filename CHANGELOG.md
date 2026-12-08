@@ -11,12 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The C core receives and sends large request bodies in chunks, which go on after a reconnect:
-  `rf_request_chunked`, `rf_body_next`, `rf_body_taken` and the `max_bodies` setting. The
-  setting is 0 by default and the Python package does not use it yet, so nothing changes for a
-  Python program. Replies are not sent in chunks yet.
-- The C codec reads and writes the frames of large bodies sent in chunks (`RF_DATA`, `RF_ACK` and
-  their flags). Nothing sends them yet: a peer that gets one closes the connection, as before.
+- C core (not callable from Python): large request bodies are sent and received in chunks, which
+  go on after a reconnect: `rf_request_chunked`, `rf_body_next`, `rf_body_taken`, the
+  `max_bodies` setting and the `RF_DATA` and `RF_ACK` frames. With the setting at 0, the default,
+  a peer that gets such a frame closes the connection, as before. Replies are not sent in chunks
+  yet.
 
 ## [0.1.39] - 2026-11-29
 
