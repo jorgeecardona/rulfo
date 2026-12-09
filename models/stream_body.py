@@ -1,13 +1,13 @@
 """Model of a body that is still being produced, such as live audio, sent piece by piece.
 
-``rulfo`` does not send such a body yet: the rules here are the design, checked before the code.
-``Rules()`` is the design. Every other value of a field switches one rule off, and a test shows
+The rules here are checked before the code. ``Rules()`` is the design. Every other value of a field switches one rule off, and a test shows
 which property then fails.
 
 The length is not known at the start, the program that produces cannot wait (a microphone), and
-the receiver answers with text while the body is on the way. There is one connection and no
-resume: the sender keeps only what the receiver did not take yet, and a cut fails the body. The
-rules are in ``docs/model.md``.
+the receiver answers with text while the body is on the way. The receiver's program starts at the
+first piece, and can end the request before the body ends. There is no resume: the sender keeps
+only what the receiver did not take yet, and a cut fails the body, also when the connection comes
+back. The rules are in ``docs/designs.md``.
 
 Run: python models/stream_body.py
 """
@@ -23,8 +23,9 @@ from musil import Action, LivenessResult, Model, Result, check, check_liveness
 END = -1  # on the way to the receiver: the end of the body
 ABORT = -2  # on the way to the receiver: the sender gave up
 DONE = -3  # on the way to the sender: the receiver has the whole body. Else: pieces taken.
+ENDED = -4  # on the way to the sender: the receiver's program ended the request early
 
-type Over = Literal["failed", "done"]
+type Over = Literal["failed", "done", "ended"]
 
 
 @dataclass(frozen=True)
@@ -39,7 +40,12 @@ class Rules:
       (S6). False when every piece was taken.
     - ``takes_while_text_waits``: the receiver takes pieces while the sender did not read its
       text (S7).
-    - ``cuts``, ``aborts``: how often each can happen. ``deadline``: whether it passes.
+    - ``drops_after_end``: after the receiver's program ended the request, the receiver takes no
+      more pieces (S9). False takes them.
+    - ``resumes``: after a cut the sender goes on from the last number it read (S10). False: the
+      body is failed for good.
+    - ``cuts``, ``aborts``, ``ends_early``, ``reconnects``: how often each can happen.
+      ``deadline``: whether it passes.
     """
 
     pieces: int = 3
@@ -48,8 +54,12 @@ class Rules:
     ends_on_end: bool = True
     done_on_answer: bool = True
     takes_while_text_waits: bool = True
+    drops_after_end: bool = True
+    resumes: bool = False
     cuts: int = 1
     aborts: int = 1
+    ends_early: int = 1
+    reconnects: int = 1
     deadline: bool = True
 
 
@@ -71,10 +81,15 @@ class World:
     got: int = 0
     whole: bool = False
     failed: bool = False
+    started: bool = False  # the program of the receiver runs: it started at the first frame
+    ended: bool = False  # the program of the receiver ended the request before the body ended
+    late: bool = False  # a piece was taken after that
     text: bool = False  # a reply that the sender did not read yet
     # faults
     cuts: int = 0
     aborts: int = 0
+    early: int = 0
+    reconnects: int = 0
 
 
 def _give_up(w: World) -> World:
@@ -133,8 +148,13 @@ def _take(rules: Rules) -> Action[World]:
         w = replace(w, forward=rest)
         if w.failed:
             return w
+        if w.ended:
+            if rules.drops_after_end:
+                return w
+            w = replace(w, late=True)
         if frame == ABORT:
             return replace(w, failed=True)
+        w = replace(w, started=True)
         if frame == END:
             return replace(w, whole=True, back=(*w.back, DONE))
         return replace(w, got=w.got + 1, text=True, back=(*w.back, w.got + 1))
@@ -148,6 +168,8 @@ def _read(rules: Rules) -> Action[World]:
         w = replace(w, back=rest)
         if w.sender is not None:
             return w
+        if number == ENDED:
+            return replace(w, sender="ended")
         if number == DONE:
             return replace(w, sender="done")
         w = replace(w, taken=number)
@@ -165,6 +187,8 @@ def _read_text() -> Action[World]:
 def _cut(rules: Rules) -> Action[World]:
     def apply(w: World) -> World:
         whole = w.whole or (not rules.ends_on_end and w.got > 0)
+        if rules.resumes:  # the broken design: both sides go on, the sender from what it read
+            return replace(w, up=False, forward=(), back=(), cuts=w.cuts + 1, sent=w.taken)
         return replace(
             w,
             up=False,
@@ -177,6 +201,29 @@ def _cut(rules: Rules) -> Action[World]:
         )
 
     return Action("cut", lambda w: w.up and w.cuts < rules.cuts, apply)
+
+
+def _reconnect(rules: Rules) -> Action[World]:
+    """The connection comes back. The body is not on it (S10): a stream never resumes."""
+    return Action(
+        "reconnect",
+        lambda w: not w.up and w.reconnects < rules.reconnects,
+        lambda w: replace(w, up=True, reconnects=w.reconnects + 1),
+    )
+
+
+def _receiver_ends(rules: Rules) -> Action[World]:
+    """The program of the receiver ends the request before the body ends (S9)."""
+
+    def guard(w: World) -> bool:
+        over = w.whole or w.failed or w.ended
+        return w.started and not over and w.early < rules.ends_early
+
+    def apply(w: World) -> World:
+        back = (*w.back, ENDED) if w.up else w.back
+        return replace(w, ended=True, early=w.early + 1, back=back)
+
+    return Action("receiver_ends", guard, apply)
 
 
 def _abort(rules: Rules) -> Action[World]:
@@ -222,7 +269,16 @@ def _invariants(rules: Rules) -> dict[str, Callable[[World], bool]]:
         """A body that the sender takes for delivered is whole at the receiver."""
         return w.sender != "done" or w.whole
 
-    return {"bounded": bounded, "whole-is-whole": whole_is_whole, "done-is-true": done_is_true}
+    def ended_takes_none(w: World) -> bool:
+        """After the receiver's program ended the request, no piece is taken."""
+        return not w.late
+
+    return {
+        "bounded": bounded,
+        "whole-is-whole": whole_is_whole,
+        "done-is-true": done_is_true,
+        "ended-takes-none": ended_takes_none,
+    }
 
 
 def stream_body_model(rules: Rules | None = None) -> Model[World]:
@@ -239,13 +295,15 @@ def stream_body_model(rules: Rules | None = None) -> Model[World]:
             _read(rules),
             _read_text(),
             _cut(rules),
+            _reconnect(rules),
+            _receiver_ends(rules),
             _abort(rules),
             _sender_deadline(rules),
             _receiver_deadline(rules),
             _wait(),
         ],
         invariants=_invariants(rules),
-        terminal=lambda w: w.sender is not None or w.whole or w.failed,
+        terminal=lambda w: w.sender is not None or w.whole or w.failed or w.ended,
     )
 
 
@@ -255,12 +313,12 @@ def check_safety(rules: Rules | None = None) -> Result[World]:
 
 
 def check_arrives(rules: Rules | None = None) -> LivenessResult[World]:
-    """The whole body arrives, when nothing fails it and the window holds all of it.
+    """The whole body arrives, when nothing fails or ends it and the window holds all of it.
 
     The sender's program never has to read the text for that.
     """
     rules = rules or Rules()
-    rules = replace(rules, window=rules.pieces, cuts=0, aborts=0, deadline=False)
+    rules = replace(rules, window=rules.pieces, cuts=0, aborts=0, ends_early=0, deadline=False)
     own = ["produce", "finish", "send", "send_end", "take", "read"]
     return check_liveness(stream_body_model(rules), goal=lambda w: w.whole, fair=own)
 

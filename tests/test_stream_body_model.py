@@ -35,6 +35,10 @@ REACHED: dict[str, Callable[[World], bool]] = {
     "overflow": lambda w: w.sender == "failed" and w.produced - w.taken == 2 and not w.aborts,
     "failed-after-a-cut": lambda w: w.cuts == 1 and w.failed,
     "whole-but-the-sender-does-not-know": lambda w: w.whole and w.sender == "failed",
+    "starts-before-the-end": lambda w: w.started and not w.finished and not w.whole,
+    "ended-early": lambda w: w.sender == "ended" and not w.whole and w.got > 0,
+    "ended-while-pieces-are-on-the-way": lambda w: w.ended and bool(w.forward),
+    "back-and-still-failed": lambda w: w.cuts == 1 and w.reconnects == 1 and w.up and w.failed,
 }
 
 
@@ -49,8 +53,10 @@ def test_the_design_reaches(name: str) -> None:
         (Rules(fails_on_overflow=False), "bounded"),
         (Rules(ends_on_end=False), "whole-is-whole"),
         (Rules(done_on_answer=False), "done-is-true"),
+        (Rules(drops_after_end=False), "ended-takes-none"),
+        (Rules(resumes=True), "whole-is-whole"),
     ],
-    ids=["keeps-everything", "cut-is-the-end", "done-too-early"],
+    ids=["keeps-everything", "cut-is-the-end", "done-too-early", "takes-after-end", "resumes"],
 )
 def test_without_a_rule_its_property_fails(rules: Rules, invariant: str) -> None:
     model = stream_body_model(rules)

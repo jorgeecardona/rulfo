@@ -148,18 +148,25 @@ uv run pytest -q tests/test_stream_body_model.py
 - S6. The sender takes the body for delivered only on "done".
 - S7. The receiver takes pieces also while the sender did not read its text.
 - S8. Each side has a deadline.
+- S9. The receiver's program starts at the first piece, and can end the request before the body
+  ends. The receiver then takes no more pieces, and tells the sender, which stops and never takes
+  the body for delivered.
+- S10. A stream never resumes. After a cut the body is failed, also when the connection comes
+  back.
 
 ### What it checks
 
-The model has a body of 1 to 4 pieces, one cut, one stop and the deadline of each side.
+The model has a body of 1 to 4 pieces, one cut, a connection that comes back, one early end by the
+receiver's program, one stop and the deadline of each side.
 
 | Property | Statement | Fails without |
 |---|---|---|
 | Bounded | The sender keeps at most a window of pieces. | S4 |
-| Whole is whole | A body taken for whole has every piece of an ended body. | S2 |
+| Whole is whole | A body taken for whole has every piece of an ended body. | S2, S10 |
 | Done is true | A body that the sender takes for delivered is whole. | S6 |
 | Arrives | The whole body arrives when the window holds it, also if the text is never read. | S7 |
 | Receiver ends | The receiver's body ends, whole or failed. | S8 |
+| Ended takes none | After the program ended the request, no piece is taken. | S9 |
 
 The tests also show that the receiver can have the whole body while the sender takes it for
 failed: the answer did not arrive in time.
