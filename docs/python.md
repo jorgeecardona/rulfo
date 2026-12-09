@@ -18,6 +18,8 @@ if result.outcome is rulfo.Outcome.COMPLETED:
 ```
 
 `timeout` has no default: every request has a deadline. `request` returns when it has an outcome.
+A body above `Config.max_length`, or one that must not hold up other messages, goes as a `Body`: see
+[Large bodies](large-bodies.md).
 
 | Outcome | What happened | Safe to send as a new request |
 |---|---|---|

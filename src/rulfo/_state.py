@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from rulfo._body import Body
+from rulfo._body import Body, BodyChanged
 from rulfo._core import ffi, lib
 from rulfo._store import Store
 from rulfo._types import (
@@ -21,6 +21,7 @@ from rulfo._types import (
     Ready,
     ReplyReceived,
     RequestReceived,
+    RulfoError,
     StopReceived,
     Value,
     ValueReceived,
@@ -271,6 +272,7 @@ class PeerState:
         self._ids = ids or Ids()
         self._room = room or Room(self.config.body_bytes)
         self._sendable: dict[bytes, None] = {}  # open requests with a body that may send a chunk
+        self._failed: list[tuple[bytes, RulfoError]] = []  # bodies that cannot be read
         self._offset = ffi.new("uint64_t *")
         self._length = ffi.new("size_t *")
         self._answering = 0  # ids of which this state got the newest copy
@@ -1013,9 +1015,7 @@ class PeerState:
         sent only after the ACK of this connection, and at most a window of 1 MiB beyond the last
         ACK, so the call returns false until the other side takes more.
 
-        Raises:
-            BodyChanged: The ``Body`` of the request cannot be read: the request is still open.
-                Call ``abandon`` for it.
+        A request whose ``Body`` cannot be read is closed, and ``take_failed`` gives its error.
         """
         while self._sendable:
             request_id = next(iter(self._sendable))
@@ -1034,7 +1034,12 @@ class PeerState:
                 self._header,
             )
             if status == lib.RF_OK:
-                data = kept.body.read(self._offset[0], self._length[0])
+                try:
+                    data = kept.body.read(self._offset[0], self._length[0])
+                except BodyChanged as error:
+                    self._failed.append((request_id, error))
+                    self.abandon(request_id, stop=True)
+                    return True
                 self._out += ffi.buffer(self._header)
                 self._out += data
                 self._sendable[request_id] = None  # the next one of the others goes first
@@ -1047,6 +1052,14 @@ class PeerState:
             ):
                 raise _fail(status)
         return False
+
+    def take_failed(self) -> list[tuple[bytes, RulfoError]]:
+        """The requests that ``send_chunk`` closed because their ``Body`` cannot be read.
+
+        Each one has its id and a ``BodyChanged``. The list is emptied.
+        """
+        failed, self._failed = self._failed, []
+        return failed
 
     def _body_start(self, request_id: bytes) -> None:
         """An offer of a body in chunks, on a new connection or the first time."""

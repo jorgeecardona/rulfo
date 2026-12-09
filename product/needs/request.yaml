@@ -164,5 +164,21 @@ needs:
         who: jorge
         date: 2026-11-29
         quote: "open the rulfo need for streamed bodies"
-      - {kind: secondary, date: 2026-11-29, locator: "docs/designs.md#chunks"}
+      - {kind: secondary, date: 2026-11-29, locator: "docs/model.md#chunks"}
 
+  - id: RF-19
+    text: >
+      When a body is large, such as model weights, the developer can send it in one request that
+      goes on after a reconnect and lets other messages through while it is on the way.
+    sources:
+      - {kind: assumption, date: 2026-11-29, locator: "docs/large-bodies.md"}
+    proofs:
+      - "test:tests/test_body_peer.py::test_a_body_in_chunks_reaches_the_handler_whole"
+      - "test:tests/test_body_peer.py::test_a_cut_in_the_middle_goes_on_and_the_handler_runs_once"
+      - "test:tests/test_body_peer.py::test_other_messages_go_between_the_chunks"
+      - "test:tests/test_body_peer.py::test_a_body_above_max_body_is_refused_and_says_so"
+      - "test:tests/test_body.py::test_a_receiver_that_restarted_asks_for_the_body_from_its_first_byte"
+      - "test:tests/test_body.py::test_a_body_that_does_not_fit_the_room_is_refused_as_busy_and_takes_none"
+      - "test:tests/test_chunks_model.py::test_a_body_above_the_budget_is_refused_and_never_held"
+      - "test:tests/test_chunks_conformance.py::test_the_core_replays_the_model"
+      - "test:tests/test_examples.py::test_the_large_body_example_prints_what_the_page_shows"

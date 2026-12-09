@@ -171,6 +171,9 @@ schema, or a language other than Python. rulfo has none of them.
   busy, and runs it at most once.
 - A request that a second process can take over: `request_copy` sends an id and a deadline that you
   stored. With `Server(party_of=...)` each of those processes can have its own name.
+- Large bodies: a `rulfo.Body` goes in chunks, lets other messages through, and goes on after a
+  reconnect. See
+  [Large bodies](https://cardona-oss.gitlab.io/rulfo/large-bodies/).
 - Any ordered byte stream: TCP and unix sockets with `rulfo.StreamTransport`, and a memory
   transport for tests. Two WebSocket adapters to copy are in
   [Transports](https://cardona-oss.gitlab.io/rulfo/transports/).
@@ -187,6 +190,7 @@ schema, or a language other than Python. rulfo has none of them.
 - A `Peer` serves one remote party over one connection. `rulfo.Server` keeps one for each name.
 - rulfo does not encrypt or authenticate. Use a transport that does.
 - The body is bytes. rulfo has no serialization and no schema.
+- Replies are not sent in chunks, and a body must have a known length.
 - A replier that restarts forgets the ids it ran. A request that is still open runs again, and
   the handler sees `request.repeat` as true.
 - `request` keeps all replies in memory until the outcome.
@@ -204,6 +208,7 @@ schema, or a language other than Python. rulfo has none of them.
   what is designed and what is an idea
 - Guide: [Peer](https://cardona-oss.gitlab.io/rulfo/python/),
   [Latest value](https://cardona-oss.gitlab.io/rulfo/latest/),
+  [Large bodies](https://cardona-oss.gitlab.io/rulfo/large-bodies/),
   [Server](https://cardona-oss.gitlab.io/rulfo/server/),
   [Transports](https://cardona-oss.gitlab.io/rulfo/transports/),
   [Errors](https://cardona-oss.gitlab.io/rulfo/errors/),

@@ -10,7 +10,9 @@ import os
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 
+from rulfo._body import Body
 from rulfo._peer import Handler, Party, Peer, Stream, Watch, check_request, ended_stream, timeout_ms
+from rulfo._state import Room
 from rulfo._store import Store
 from rulfo._transport import Transport
 from rulfo._types import Config, Outcome, PeerClosed, Result
@@ -84,6 +86,7 @@ class Server:
         self._clock = clock
         self._parties: dict[str, _Party] = {}
         self._party_of = party_of
+        self._room = Room(self.config.body_bytes)  # for the bodies in chunks of every name
         self._shared: dict[str, Party] = {}  # for each result of ``party_of`` that has a Peer
         self._closed = False
         self._offered: dict[str, str] = {}  # for each key: who request_one offered to last
@@ -135,7 +138,7 @@ class Server:
         self,
         name: str,
         key: str,
-        body: bytes = b"",
+        body: bytes | Body = b"",
         *,
         timeout: float,  # noqa: ASYNC109 -- the deadline that goes on the wire
     ) -> Result:
@@ -162,7 +165,7 @@ class Server:
         self,
         names: Sequence[str],
         key: str,
-        body: bytes = b"",
+        body: bytes | Body = b"",
         *,
         timeout: float,  # noqa: ASYNC109 -- the deadline that goes on the wire
     ) -> Result:
@@ -233,7 +236,7 @@ class Server:
         self,
         name: str,
         key: str,
-        body: bytes = b"",
+        body: bytes | Body = b"",
         *,
         timeout: float,  # noqa: ASYNC109 -- the deadline that goes on the wire
     ) -> AsyncGenerator[Stream]:
@@ -370,6 +373,7 @@ class Server:
                 clock=self._clock,
                 name=name,
                 store=self._store,
+                _room=self._room,
             )
             peer._connection_changed = self._changed_connection  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
             if of is not None and shared is not None:

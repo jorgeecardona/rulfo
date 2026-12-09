@@ -83,6 +83,7 @@ plugins:
           - use-cases.md
           - python.md
           - latest.md
+          - large-bodies.md
           - server.md
           - transports.md
           - errors.md
@@ -102,6 +103,7 @@ nav:
     - Use cases: use-cases.md
     - Peer: python.md
     - Latest value: latest.md
+    - Large bodies: large-bodies.md
     - Server: server.md
     - Transports: transports.md
     - Errors: errors.md

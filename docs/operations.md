@@ -322,6 +322,7 @@ model before its code.
 | Learn that the other side is gone | a link check (PING), built | "Gone" is reported only after the connection ended, or stayed silent for longer than a limit. |
 | Stop work that nobody waits for | [STOP](#stopping-a-request) of `request`, built | A replier that reads the STOP cancels the handler and sends nothing more. A STOP can be lost: nothing says that it arrived. |
 | Who is connected | [`presence_key`](server.md#who-is-connected) of `Server`, built | A `latest` value with the names that have a connection. |
+| A body larger than one frame, in one request | [`Body`](large-bodies.md), built | The body goes in chunks, goes on after a reconnect and reaches the handler once. The receiver holds at most its budget. Replies are not sent in chunks. |
 | A task for one of several workers (PUSH/PULL) | [`work`](#work), built | A task runs on at most one worker. It is not queued and not kept after its deadline. |
 
 ## Designed, not built
@@ -333,6 +334,7 @@ Rules that you cannot use yet are in [Designs, not built](designs.md).
 Nothing is designed for these:
 
 - Brokers, proxies, routing between machines and wildcard keys.
+- Replies in chunks. Capability bit 5 is kept for them.
 - Compatibility with ZeroMQ or Zenoh.
 
 ## Out of scope

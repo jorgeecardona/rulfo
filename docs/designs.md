@@ -5,85 +5,12 @@ before its code. The models of built code are in [Model](model.md).
 
 | Design | What it would state | State |
 |---|---|---|
-| [A request body in chunks](#chunks) | A large body goes on after a reconnect and is given once. | Designed. In the C core, off by default. Replies are not sent in chunks yet. |
 | [A streamed body](#stream-body) | A body is whole only at its end. The sender keeps a limited window, and a cut fails the body. | Designed. |
 | [Quorum](#quorum) | The call says when enough parties completed, when that cannot happen, and what it knows of each. | Designed. |
 | [Stored queue](#stored-queue) | A stored message runs at least once. | Designed. |
 | [Publish](#publish) | A slow subscriber loses the oldest events and counts them. | Designed. |
 | [Several streams in one connection](#streams) | The rules of a request hold when frames of two streams arrive in any order. | Designed. |
 | [Newest value over a lossy network](#network) | The receiver ends with the last version when messages are sent again. | Designed. |
-
-## chunks
-
-!!! warning "Not built"
-    Not in the Python package. The C core does this for request bodies only, with
-    `max_bodies` above 0, which is not the default.
-
-The model is `models/chunks.py`: a large body sent in chunks, which goes on after a reconnect.
-
-### Run it
-
-```bash
-uv run python models/chunks.py
-```
-
-```bash
-uv run pytest -q tests/test_chunks_model.py
-```
-
-### Rules
-
-- C1. On each connection the sender first offers the body.
-- C2. The receiver answers the offer, and each chunk, with the number of chunks that it has taken,
-  from the first one without a gap.
-- C3. The sender sends no chunk on a connection before it read that number. It goes on from there.
-- C4. The receiver keeps its chunks when a connection ends.
-- C5. After the whole body, the receiver gives it to its program once, keeps no chunk, and keeps
-  the fact.
-- C6. At most a window of chunks is sent beyond the last number that the sender read.
-- C7. An offer has a tag that names the body. An offer with another tag drops the chunks held.
-- C8. At the deadline the sender sends nothing more, and the receiver drops the chunks.
-- C9. A receiver can refuse an offer, and a sender can stop. Then C8 holds for both. As in rule
-  11 of `request`, a refusal answers only the first copy: after a refusal of a later one, and
-  after a lost one, the deadline ends the sender. A STOP can be lost: then the deadline ends the
-  receiver.
-- C10. At the offer the receiver reserves room for the whole body. It refuses an offer that does
-  not fit its budget. It holds no more than its budget, the last chunk of a body included.
-
-### What it checks
-
-The model has one id, a body of 1 to 4 chunks, a budget of chunks for the receiver, up to 2
-cuts, one restart of the receiver, one restart of the sender (another body under the same id),
-one refusal, one stop and the deadline of each side. A cut loses what is on the way, in both
-directions.
-
-| Property | Statement | Fails without |
-|---|---|---|
-| Bounded | The receiver holds at most its budget of chunks. | C10 |
-| No gap | Each chunk that arrives for a body that goes on is the one needed next. | C3, not reading an old connection |
-| One body | The chunks that are joined are of one body. | C7 |
-| Goes on | No chunk that the sender knows had arrived is sent again. | C4 |
-| Given once | The program gets a body once for the id, and once more after each restart at most. | C5 |
-| Freed | A receiver for which the body is over holds no chunk of it. | C8 and C9 on the receiver |
-| Ends | A sender whose body is over sends no chunk. | C8 and C9 on the sender |
-| Arrives | The program gets a body, with no refusal, stop or deadline. | |
-
-### What it does not prove
-
-- How long the receiver keeps the fact of C5, and that every side's deadline passes.
-- The sender keeps the whole body: a restarted receiver needs it from the first chunk.
-- The window (C6) only limits what is sent: no property says how much memory it takes.
-- Bodies in both directions at once, and two bodies on one connection.
-- That a PING waits for one chunk at most. That is about the order of frames in the send buffer.
-- Two receivers of one id. `core/tests/test_chunks.c` has two connections that share one store.
-- Bytes, and the Python package, which sends no chunks yet.
-
-### The code
-
-`tests/test_chunks_conformance.py` takes 400 random runs of the model and does each step on two
-peers of the C core: a chunk is one DATA of 256 KiB, so the core's window is 4 chunks. After each
-step it compares the frames on the way, the bytes that the replier holds and what the requester
-can send.
 
 ## network
 

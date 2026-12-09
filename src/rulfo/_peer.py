@@ -12,7 +12,8 @@ from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 
-from rulfo._state import Ids, PeerState
+from rulfo._body import Body
+from rulfo._state import Ids, PeerState, Room
 from rulfo._store import Store
 from rulfo._transport import Transport
 from rulfo._types import (
@@ -46,6 +47,7 @@ from rulfo._types import (
 _log = logging.getLogger("rulfo")
 
 _ID_SIZE = 16
+_OFFER_SIZE = 16  # bytes of the offer of a body in chunks
 # The most one call of Transport.send gets. Some transports refuse large messages: the
 # websockets library closes a connection above 1 MiB.
 _PIECE = 64 * 1024
@@ -58,11 +60,15 @@ _LONGEST_WAIT_MS = 1000
 _LONGEST_IDLE_WAIT_MS = 10_000
 
 
-def check_request(key: str, body: bytes, max_length: int) -> None:
-    """Raises ValueError for a key and body that cannot be sent."""
+def check_request(key: str, body: bytes | Body, max_length: int) -> None:
+    """Raises ValueError for a key and body that cannot be sent.
+
+    A ``Body`` has only its offer in the frame, of 16 bytes.
+    """
     size = len(key.encode())
-    if not 0 < size <= _MAX_KEY or size + len(body) > max_length:
-        msg = f"a key of {size} bytes with a body of {len(body)} cannot be sent"
+    length = _OFFER_SIZE if isinstance(body, Body) else len(body)
+    if not 0 < size <= _MAX_KEY or size + length > max_length:
+        msg = f"a key of {size} bytes with a body of {length} cannot be sent"
         raise ValueError(msg)
 
 
@@ -92,6 +98,7 @@ class _Link:
     due: asyncio.Event = field(default_factory=asyncio.Event)  # a watch of the other side is due
     stop: asyncio.Event = field(default_factory=asyncio.Event)  # end this connection
     done: asyncio.Event = field(default_factory=asyncio.Event)  # nothing more is read from it
+    bodies: asyncio.Event = field(default_factory=asyncio.Event)  # a chunk may be sent
     sending: int = 0  # bytes given to the transport and not yet sent
     error: RulfoError | None = None  # why this side ends the connection
 
@@ -380,12 +387,13 @@ class Peer:
         name: str = "",
         store: Store | None = None,
         _party: Party | None = None,  # Server sets it, for names that are one party
+        _room: Room | None = None,  # Server sets it: the memory for bodies in chunks of all names
     ) -> None:
         self.name = name
         self._store = store
         self._calls = 0  # calls of request and request_copy that have not returned
         ids = None if _party is None else _party.ids
-        self._state = PeerState(config, store=store, on_due=self._on_due, ids=ids)
+        self._state = PeerState(config, store=store, on_due=self._on_due, ids=ids, room=_room)
         # The other Peers of the party, found by their state.
         self._mates: dict[PeerState, Peer] = {} if _party is None else _party.peers
         if _party is not None:
@@ -420,6 +428,14 @@ class Peer:
     def running(self) -> int:
         """Handlers that run now."""
         return len(self._running)
+
+    @property
+    def held_bytes(self) -> int:
+        """Bytes counted for the bodies in chunks that arrive or wait for their handler.
+
+        It is at most ``Config.body_bytes``, which a ``Server`` shares between its names.
+        """
+        return self._state.held_bytes
 
     @property
     def idle(self) -> bool:
@@ -473,6 +489,7 @@ class Peer:
             asyncio.create_task(self._read(link)),
             asyncio.create_task(self._write(link)),
             asyncio.create_task(self._pump(link)),
+            asyncio.create_task(self._chunks(link)),
             asyncio.create_task(link.stop.wait()),
         ]
         try:
@@ -508,7 +525,7 @@ class Peer:
     async def request(
         self,
         key: str,
-        body: bytes = b"",
+        body: bytes | Body = b"",
         *,
         timeout: float,  # noqa: ASYNC109 -- the deadline that goes on the wire
     ) -> Result:
@@ -523,12 +540,17 @@ class Peer:
 
         Args:
             key: Which handler runs it.
-            body: The bytes for the handler.
+            body: The bytes for the handler. A ``Body`` goes in chunks, so it can be larger
+                than ``Config.max_length``: see "Large bodies" in the guide. The deadline
+                covers the whole transfer and the handler.
             timeout: Seconds until the request expires. All replies are kept in memory: for
                 many replies, use ``stream``.
 
         Raises:
             ValueError: An empty key, or a key and body above the largest length.
+            CallError: ``body`` is a ``Body`` and one side takes no bodies in chunks
+                (``Config.max_bodies``).
+            BodyChanged: The file of a ``Body`` changed while it was sent.
             PeerClosed: ``aclose`` was called.
         """
         check_request(key, body, self.config.max_length)
@@ -536,7 +558,9 @@ class Peer:
         pending = _Pending(asyncio.get_running_loop().create_future())
         return await self._call(os.urandom(_ID_SIZE), key, body, deadline, pending)
 
-    async def _offer(self, request_id: bytes, key: str, body: bytes, deadline: int) -> Result:
+    async def _offer(
+        self, request_id: bytes, key: str, body: bytes | Body, deadline: int
+    ) -> Result:
         """``request`` with an id and deadline that ``Server.request_one`` chose.
 
         The first copy on this ``Peer``, so a wait that ends early sends a STOP (rule 17):
@@ -585,6 +609,8 @@ class Peer:
         Raises:
             ValueError: An id that is not 16 bytes, a deadline too far away, an empty key, or a
                 key and body above the largest length.
+            TypeError: A ``Body``. Two processes cannot share one: see "Large bodies" in the
+                guide.
             CallError: This ``Peer`` already waits for this id, or ``sent_before`` is true and
                 the other side does not drop repeated ids.
             PeerClosed: ``aclose`` was called.
@@ -592,6 +618,9 @@ class Peer:
         if len(request_id) != _ID_SIZE:
             msg = f"a request id has {_ID_SIZE} bytes, not {len(request_id)}"
             raise ValueError(msg)
+        if isinstance(body, Body):  # pyright: ignore[reportUnnecessaryIsInstance]
+            msg = "request_copy takes bytes: a Body cannot be shared by two processes"
+            raise TypeError(msg)
         check_request(key, body, self.config.max_length)
         if deadline_ms - self._clock() > _LONGEST_TIMEOUT * 1000:
             msg = f"the deadline is more than {_LONGEST_TIMEOUT} seconds away"
@@ -605,7 +634,7 @@ class Peer:
     async def stream(
         self,
         key: str,
-        body: bytes = b"",
+        body: bytes | Body = b"",
         *,
         timeout: float,  # noqa: ASYNC109 -- the deadline that goes on the wire
     ) -> AsyncGenerator[Stream]:
@@ -761,11 +790,43 @@ class Peer:
                 if not served:  # nothing to serve a mark with: do not spin
                     break
 
+    async def _chunks(self, link: _Link) -> None:
+        """Sends the chunks of the bodies in chunks, one at a time.
+
+        A chunk is queued only when nothing else waits to be sent, so a PING, a reply or a request
+        waits behind one chunk at most, and a slow link holds one chunk and not a whole body.
+        Replies and requests that wait for room go first.
+        """
+        while True:
+            await link.bodies.wait()
+            link.bodies.clear()
+            while self._state.sends_chunks:
+                await self._drain()
+                await asyncio.sleep(0)  # the replies and requests that waited take the room
+                if link is not self._link:
+                    return
+                if self._buffered() > 0:
+                    await self._changed.wait()
+                    continue
+                sent = self._state.send_chunk(self._clock())
+                self._fail_bodies()
+                self._after()
+                if not sent:  # the next ACK wakes this task
+                    break
+
+    def _fail_bodies(self) -> None:
+        """Ends the calls whose ``Body`` cannot be read."""
+        for request_id, error in self._state.take_failed():
+            pending = self._pending.pop(request_id, None)
+            if pending is not None and not pending.future.done():
+                pending.future.set_exception(error)
+            self._notify()
+
     async def _call(  # noqa: PLR0913
         self,
         request_id: bytes,
         key: str,
-        body: bytes,
+        body: bytes | Body,
         deadline: int,
         pending: _Pending,
         *,
@@ -790,7 +851,7 @@ class Peer:
         self,
         request_id: bytes,
         key: str,
-        body: bytes,
+        body: bytes | Body,
         deadline: int,
         pending: _Pending,
         *,
@@ -909,6 +970,8 @@ class Peer:
                 link.stop.set()
             elif self._state.unsent:
                 link.wake.set()
+            if self._state.sends_chunks:
+                link.bodies.set()
         self._arm()
 
     def _arm(self) -> None:
@@ -1033,10 +1096,12 @@ class Peer:
                     if pending := self._pending.get(request_id):
                         pending.replies.append(Reply(number, body, error))
                         pending.arrived.set()
-                case Ended(request_id, outcome):
+                case Ended(request_id, outcome, _, too_large):
                     pending = self._pending.pop(request_id, None)
                     if pending is not None and not pending.future.done():
-                        pending.future.set_result(Result(outcome, tuple(pending.replies)))
+                        pending.future.set_result(
+                            Result(outcome, tuple(pending.replies), too_large=too_large)
+                        )
                     self._notify()
                 case Failed(request_id, reason):
                     pending = self._pending.pop(request_id, None)

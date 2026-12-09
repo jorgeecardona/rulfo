@@ -7,15 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.42] - 2026-12-09
+## [0.1.43] - 2026-12-09
 
 ### Added
 
-- `rulfo.Body`, `Config.max_bodies`, `max_body`, `body_bytes` and `chunk`: `PeerState` sends a
-  request body in chunks and takes one, and goes on after a reconnect. The receiver reserves room
-  for the whole body when the offer arrives, and refuses a body that does not fit. `Peer` and
-  `Server` do not use it yet, and with `max_bodies` 0, the default, nothing changes.
-- `Ended.too_large`, and the event `Failed` for a request that cannot go on and has no outcome.
+- Large bodies: `rulfo.Body` goes in chunks as the body of `Peer.request`, `Peer.stream`,
+  `Server.request`, `Server.request_one` and `Server.stream`. Other messages go between the chunks,
+  and after a reconnect the transfer goes on where it stopped. `Body.file` reads one chunk at a
+  time. Turn it on with `Config.max_bodies` above 0 on both sides. The receiver reserves room
+  for the whole body (`Config.body_bytes`) and refuses one above `Config.max_body`, then
+  `Result.too_large` is true. The guide is Large bodies. Replies are not sent in chunks.
+- `PeerState.send_chunk` and `take_failed`, `Ended.too_large`, and the event `Failed` for a
+  request that cannot go on and has no outcome.
+- `rulfo.BodyChanged`: the file of a `Body` changed while it was sent.
 
 ## [0.1.41] - 2026-11-29
 

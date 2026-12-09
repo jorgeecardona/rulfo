@@ -2,13 +2,6 @@ who: developer whose processes, machines or GPUs pass messages to each other
 
 needs:
 
-  - id: RF-19
-    text: >
-      When a body is large, such as model weights, the developer can send it in one request that
-      goes on after a reconnect and lets other messages through while it is on the way.
-    sources:
-      - {kind: assumption, date: 2026-11-29, locator: "docs/designs.md#chunks"}
-
   - id: RF-20
     text: >
       When the developer asks several parties, such as the clients of a training round, they can

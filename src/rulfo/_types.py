@@ -133,6 +133,9 @@ class Result:
     """How the request ended."""
     replies: tuple[Reply, ...]
     """The replies that arrived, in order. Not complete unless ``outcome`` is ``completed``."""
+    too_large: bool = False
+    """The other side refused the body in chunks as too large, and the outcome is ``busy``. Do
+    not send the same body again."""
 
     def one(self) -> bytes:
         """The body of the only reply of a completed request.

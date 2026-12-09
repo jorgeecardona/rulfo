@@ -105,7 +105,7 @@ def test_two_bodies_take_turns() -> None:
     link.requester.request(ID, "one", Body.of(BODY), 1000, 0)
     link.requester.request(b"\x01" * 16, "two", Body.of(other), 1000, 0)
     assert drive(link, stop_after=4) == 4
-    held = link.replier._ids.held  # noqa: SLF001 -- what the replier holds
+    held = link.replier._ids.held  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
     assert sorted(len(part.data) for part in held.values()) == [2 * CHUNK, 2 * CHUNK]
     drive(link)
     assert {event.key: event.body for event in requests(link.ran)} == {"one": BODY, "two": other}

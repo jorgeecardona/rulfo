@@ -46,20 +46,19 @@ Today:
   [class that you copy](transports.md).
 - The server asks the agent, and knows [who is connected](server.md#who-is-connected).
 - Your program checks who is calling before it hands the connection to rulfo.
-
-Designed: [large bodies in chunks](designs.md#chunks).
+- A [`Body`](large-bodies.md) goes in chunks that let other messages through.
 
 ## Training on many machines
 
 Training rounds with clients that come and go, such as federated learning.
 
-Today: send each client a request with a deadline. A body and its key fit in 16 MiB by default
-(`Config.max_length`).
+Today:
 
-Designed:
+- Send each client a request with a deadline.
+- A body above 16 MiB (`Config.max_length`) goes as a [`Body`](large-bodies.md): in chunks that
+  go on after a reconnect, in either direction, as a request.
 
-- [Large bodies in chunks](designs.md#chunks), which go on after a reconnect.
-- [One task to several clients](designs.md#quorum), done when enough completed it.
+Designed: [one task to several clients](designs.md#quorum), done when enough completed it.
 
 Idea:
 
@@ -73,13 +72,12 @@ Not planned: moving data between GPUs. NCCL and similar libraries do that.
 Today: send a prompt with `stream` and read tokens as replies. Load can be a `latest` value that
 your router watches. Cancel stops the handler.
 
-Designed: [large bodies in chunks](designs.md#chunks).
-
 Not planned: moving caches between GPUs.
 
 ## Live audio, such as dictation
 
-Today: send recorded audio in one request, and read the text as replies.
+Today: send recorded audio in one request, as bytes or as a [`Body`](large-bodies.md), and read
+the text as replies.
 
 Designed: a [body that is still being produced](designs.md#stream-body), sent piece by piece, with
 replies while it is sent.

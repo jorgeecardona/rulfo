@@ -173,14 +173,11 @@ An id is no longer watched after its UNWATCH, after a refused VALUE and when the
 
 ## chunks
 
-C core only: the Python package does not send or accept these frames.
-
 A request body of any length goes in pieces, and the transfer goes on after a reconnect. Other
-frames can go between the pieces. The rules are in the [design](designs.md#chunks).
+frames can go between the pieces. The rules are in the [model](model.md#chunks).
 
-A peer announces bit 4 only when its `max_bodies` setting is above 0. The default is 0. The
-Python package does not use the setting yet. Replies are not sent in chunks: they get bit 5 when
-they are built.
+A peer announces bit 4 only when its `max_bodies` setting (`Config.max_bodies` in Python) is above
+0. The default is 0. Replies are not sent in chunks: they get bit 5 when they are built.
 
 Both prefaces need bit 4 before a side sends anything of this section.
 

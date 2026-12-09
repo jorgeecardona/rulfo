@@ -11,6 +11,7 @@ This page says what each model of built code proves and what it does not. The mo
 | [link check](#link-check) | Today | `tests/test_link_check_conformance.py` |
 | [latest](#latest) | Today | `tests/test_latest_conformance.py` |
 | [work](#work) | Today | none: `tests/test_work.py` compares the code with the rules |
+| [chunks](#chunks) | Today, for request bodies | `tests/test_chunks_conformance.py`, on the C core |
 
 ## request
 
@@ -443,3 +444,79 @@ the worker that ran the task with the rules. It does not replay runs of the mode
   [request model](#request) checks these for each connection.
 - Calls that run at the same time, and whose turn it is.
 - A worker that is offered the same task under two names.
+
+## chunks
+
+The model is `models/chunks.py`: a large body sent in chunks, which goes on after a reconnect.
+It is built for request bodies, in the C core and in `PeerState`, `Peer` and `Server`. The
+guide is [Large bodies](large-bodies.md). Replies in chunks are not built.
+
+### Run it
+
+```bash
+uv run python models/chunks.py
+```
+
+```bash
+uv run pytest -q tests/test_chunks_model.py
+```
+
+### Rules
+
+- C1. On each connection the sender first offers the body.
+- C2. The receiver answers the offer, and each chunk, with the number of chunks that it has taken,
+  from the first one without a gap.
+- C3. The sender sends no chunk on a connection before it read that number. It goes on from there.
+- C4. The receiver keeps its chunks when a connection ends.
+- C5. After the whole body, the receiver gives it to its program once, keeps no chunk, and keeps
+  the fact.
+- C6. At most a window of chunks is sent beyond the last number that the sender read.
+- C7. An offer has a tag that names the body. An offer with another tag drops the chunks held.
+- C8. At the deadline the sender sends nothing more, and the receiver drops the chunks.
+- C9. A receiver can refuse an offer, and a sender can stop. Then C8 holds for both. As in rule
+  11 of `request`, a refusal answers only the first copy: after a refusal of a later one, and
+  after a lost one, the deadline ends the sender. A STOP can be lost: then the deadline ends the
+  receiver.
+- C10. At the offer the receiver reserves room for the whole body. It refuses an offer that does
+  not fit its budget. It holds no more than its budget, the last chunk of a body included.
+
+### What it checks
+
+The model has one id, a body of 1 to 4 chunks, a budget of chunks for the receiver, up to 2
+cuts, one restart of the receiver, one restart of the sender (another body under the same id),
+one refusal, one stop and the deadline of each side. A cut loses what is on the way, in both
+directions.
+
+| Property | Statement | Fails without |
+|---|---|---|
+| Bounded | The receiver holds at most its budget of chunks. | C10 |
+| No gap | Each chunk that arrives for a body that goes on is the one needed next. | C3, not reading an old connection |
+| One body | The chunks that are joined are of one body. | C7 |
+| Goes on | No chunk that the sender knows had arrived is sent again. | C4 |
+| Given once | The program gets a body once for the id, and once more after each restart at most. | C5 |
+| Freed | A receiver for which the body is over holds no chunk of it. | C8 and C9 on the receiver |
+| Ends | A sender whose body is over sends no chunk. | C8 and C9 on the sender |
+| Arrives | The program gets a body, with no refusal, stop or deadline. | |
+
+### What it does not prove
+
+- How long the receiver keeps the fact of C5, and that every side's deadline passes.
+- The sender keeps the whole body: a restarted receiver needs it from the first chunk.
+- The window (C6) only limits what is sent: no property says how much memory it takes.
+- Bodies in both directions at once, and two bodies on one connection.
+- That a PING waits for one chunk at most. That is about the order of frames in the send buffer.
+- Two receivers of one id. `core/tests/test_chunks.c` has two connections that share one store.
+- Bytes.
+- Replies in chunks, and a body whose length is not known.
+
+### The code
+
+`tests/test_chunks_conformance.py` takes 400 random runs of the model and does each step on two
+peers of the C core: a chunk is one DATA of 256 KiB, so the core's window is 4 chunks. After each
+step it compares the frames on the way, the bytes that the replier holds and what the requester
+can send. The budget of rule C10 is a rule of the caller: the core refuses only when its caller
+says so.
+
+`tests/test_body.py` and `tests/test_body_peer.py` check the Python layer, which keeps the room
+of rule C10. They do not replay the model: they cut the connection, restart the receiver, stop
+the request, let the deadline pass and send a body that is too large or does not fit.
