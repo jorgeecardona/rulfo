@@ -1,7 +1,6 @@
 """Model of a large body sent in chunks, which goes on after a reconnect.
 
-``rulfo`` does not send chunks yet: the rules here are the design, checked before the code.
-``Rules()`` is the design. Every other value of a field switches one rule off, and a test shows
+The rules here are checked before the code. ``Rules()`` is the design. Every other value of a field switches one rule off, and a test shows
 which property then fails.
 
 One sender has a body of ``chunks`` chunks for one id. One receiver puts them together and gives
@@ -39,6 +38,8 @@ class Rules:
     - ``remembers_done``: the receiver keeps the fact that it gave the body to its program (C5).
     - ``checks_tag``: an offer with another tag drops the chunks of the earlier body (C7).
     - ``frees``: the receiver keeps no chunk of a body that is over for it (C8, C9).
+    - ``reserves``: the receiver reserves the whole body at the offer, and refuses an offer above
+      its ``budget`` of chunks (C10). False takes any offer.
     - ``sender_ends``: the sender sends nothing after its deadline, a stop or a refusal (C8, C9).
     - ``reads_old``: what was on the way when a connection ended arrives on the next one.
     - ``window``: how many chunks can be sent beyond the last number the sender read (C6).
@@ -53,6 +54,8 @@ class Rules:
     remembers_done: bool = True
     checks_tag: bool = True
     frees: bool = True
+    reserves: bool = True
+    budget: int = 3
     sender_ends: bool = True
     reads_old: bool = False
     cuts: int = 2
@@ -97,6 +100,7 @@ class World:
     done: bool = False  # it gave a body to its program
     receiver_over: bool = False  # deadline, stop or refusal
     given: int = 0
+    peak: int = 0  # the most chunks it held at once, the last one of a body included
     # what happened, and what the properties look at
     highest: int = 0  # the highest number this sender read from this receiver
     cuts: int = 0
@@ -202,8 +206,18 @@ def _send(rules: Rules) -> Action[World]:
     return Action("send", guard, apply, fair="weak")
 
 
-def _take_offer(rules: Rules, w: World, tag: int) -> World:
-    """Rule C7: another tag is another body, and the chunks of the earlier one are dropped."""
+def _refused(rules: Rules, w: World, *, marked: bool) -> World:
+    """The receiver refuses the offer, and the body is over for it (C9)."""
+    w = _over(rules, w)
+    # Rule 11 of ``request``: a copy that is marked is not answered with a refusal.
+    return w if marked else replace(w, back=(*w.back, REFUSE))
+
+
+def _take_offer(rules: Rules, w: World, frame: Frame) -> World:
+    """Rule C10: an offer above the budget is refused. Rule C7: another tag is another body."""
+    if rules.reserves and rules.chunks > rules.budget:
+        return _refused(rules, w, marked=frame.marked)
+    tag = frame.tag
     if rules.checks_tag and tag != w.kept:
         w = replace(w, parts=())
     w = replace(w, kept=tag)
@@ -216,6 +230,7 @@ def _take_chunk(rules: Rules, w: World, frame: Frame) -> World:
     else:
         mixed = w.mixed or any(tag != frame.tag for tag in w.parts)
         w = replace(w, parts=(*w.parts, frame.tag), mixed=mixed)
+        w = replace(w, peak=max(w.peak, len(w.parts)))
         if len(w.parts) == rules.chunks:  # rule C5: the program has it, the chunks go
             w = replace(w, parts=(), done=True, given=w.given + 1)
     return replace(w, back=(*w.back, rules.chunks if w.done else len(w.parts)))
@@ -235,7 +250,7 @@ def _receive(rules: Rules) -> Action[World]:
         if frame.kind == "stop":  # of a body that it knows nothing of: dropped
             return _over(rules, w) if w.kept is not None or w.done else w
         if frame.kind == "offer":
-            return _take_offer(rules, w, frame.tag)
+            return _take_offer(rules, w, frame)
         return _take_chunk(rules, w, frame)
 
     return Action("receive", lambda w: w.up and bool(w.forward), apply, fair="weak")
@@ -251,9 +266,9 @@ def _refuse(rules: Rules) -> Action[World]:
 
     def apply(w: World) -> World:
         marked = w.forward[0].marked
-        w = _over(rules, replace(w, forward=w.forward[1:], refusals=w.refusals + 1))
-        # Rule 11 of ``request``: a copy that is marked is not answered with a refusal.
-        return w if marked else replace(w, back=(*w.back, REFUSE))
+        return _refused(
+            rules, replace(w, forward=w.forward[1:], refusals=w.refusals + 1), marked=marked
+        )
 
     return Action("refuse", guard, apply)
 
@@ -299,7 +314,7 @@ def _receiver_deadline(rules: Rules) -> Action[World]:
     return Action("receiver_deadline", guard, lambda w: _over(rules, w))
 
 
-def _invariants() -> dict[str, Callable[[World], bool]]:
+def _invariants(rules: Rules) -> dict[str, Callable[[World], bool]]:
     def no_gap(w: World) -> bool:
         """Each chunk that arrives for a body that goes on is the one needed next."""
         return not w.gap
@@ -324,7 +339,12 @@ def _invariants() -> dict[str, Callable[[World], bool]]:
         """A sender whose body is over sends no chunk."""
         return not w.sent_late
 
+    def bounded(w: World) -> bool:
+        """The receiver holds at most its budget of chunks."""
+        return w.peak <= rules.budget
+
     return {
+        "bounded": bounded,
         "no-gap": no_gap,
         "one-body": one_body,
         "given-once": given_once,
@@ -353,7 +373,7 @@ def chunks_model(rules: Rules | None = None) -> Model[World]:
             _sender_deadline(rules),
             _receiver_deadline(rules),
         ],
-        invariants=_invariants(),
+        invariants=_invariants(rules),
         terminal=lambda w: w.done or w.sender_over or w.receiver_over,
     )
 

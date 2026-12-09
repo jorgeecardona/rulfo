@@ -30,8 +30,9 @@ Each side sends 8 bytes once, before any frame.
 | 1 | this peer sends PING frames and accepts them ([link check](operations.md#link-check)) |
 | 2 | this peer holds values ([latest](#latest)) |
 | 3 | this peer accepts STOP ([stopping a request](operations.md#stopping-a-request)) |
-| 4 | this peer takes request bodies in [chunks](#chunks). The Python package does not set it |
-| 5 to 15 | not assigned |
+| 4 | this peer takes and sends request bodies in [chunks](#chunks). It says nothing about replies |
+| 5 | reserved: reply bodies in chunks. Bit 4 never covers them, because a peer that has bit 4 closes the connection on a chunked reply |
+| 6 to 15 | not assigned |
 
 A peer that reads a wrong magic, a version it does not implement or a non-zero reserved byte
 closes the connection.
@@ -177,8 +178,9 @@ C core only: the Python package does not send or accept these frames.
 A request body of any length goes in pieces, and the transfer goes on after a reconnect. Other
 frames can go between the pieces. The rules are in the [design](designs.md#chunks).
 
-The C core does this with its `max_bodies` setting, which is 0 by default. The Python
-package announces no bit 4. Replies are not sent in chunks yet.
+A peer announces bit 4 only when its `max_bodies` setting is above 0. The default is 0. The
+Python package does not use the setting yet. Replies are not sent in chunks: they get bit 5 when
+they are built.
 
 Both prefaces need bit 4 before a side sends anything of this section.
 

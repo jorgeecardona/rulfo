@@ -47,15 +47,19 @@ uv run pytest -q tests/test_chunks_model.py
   11 of `request`, a refusal answers only the first copy: after a refusal of a later one, and
   after a lost one, the deadline ends the sender. A STOP can be lost: then the deadline ends the
   receiver.
+- C10. At the offer the receiver reserves room for the whole body. It refuses an offer that does
+  not fit its budget. It holds no more than its budget, the last chunk of a body included.
 
 ### What it checks
 
-The model has one id, a body of 1 to 4 chunks, up to 2 cuts, one restart of the receiver, one
-restart of the sender (another body under the same id), one refusal, one stop and the deadline of
-each side. A cut loses what is on the way, in both directions.
+The model has one id, a body of 1 to 4 chunks, a budget of chunks for the receiver, up to 2
+cuts, one restart of the receiver, one restart of the sender (another body under the same id),
+one refusal, one stop and the deadline of each side. A cut loses what is on the way, in both
+directions.
 
 | Property | Statement | Fails without |
 |---|---|---|
+| Bounded | The receiver holds at most its budget of chunks. | C10 |
 | No gap | Each chunk that arrives for a body that goes on is the one needed next. | C3, not reading an old connection |
 | One body | The chunks that are joined are of one body. | C7 |
 | Goes on | No chunk that the sender knows had arrived is sent again. | C4 |

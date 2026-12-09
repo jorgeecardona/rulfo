@@ -17,7 +17,8 @@ if TYPE_CHECKING:
     from musil import Action
 
 SIZE: int = lib.RF_CHUNK_MAX
-RULES = Rules(chunks=5, window=lib.RF_WINDOW // SIZE, cuts=3)
+# The budget of the model is a rule of the caller: the core refuses only when its caller says so.
+RULES = Rules(chunks=5, window=lib.RF_WINDOW // SIZE, cuts=3, budget=5)
 NOW = 1_000
 DEADLINE = 61_000
 WALKS = 400
