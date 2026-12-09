@@ -34,15 +34,25 @@ class Rules:
       (rule N2).
     - ``counts_starts``: the watcher compares the number of the holder's start before the count
       (rule N3). False compares the counts alone.
+    - ``tracks_session``: the holder keeps the answers of the watcher's newest session only (rule
+      N4). False keeps the highest version it ever read.
+    - ``refreshes``: the watcher sends its session and its version again and again, so a lost
+      answer is not the end (rule N5).
+    - ``starts_rise``: the number of the holder's start is higher after each restart (rule N6).
     - ``restarts``: how often the holder can restart.
+    - ``watcher_restarts``: how often the watcher can restart. It then has no value.
     - ``lossy``, ``duplicating``: what the network does besides reordering.
     """
 
-    versions: int = 2
+    versions: int = 1
     takes_only_higher: bool = True
     resends: bool = True
     counts_starts: bool = True
+    tracks_session: bool = True
+    refreshes: bool = True
+    starts_rise: bool = True
     restarts: int = 1
+    watcher_restarts: int = 1
     lossy: bool = True
     duplicating: bool = True
 
@@ -58,10 +68,15 @@ class World:
     start: int = 0  # of the holder
     count: int = 0  # of its newest version
     answered: Version | None = (0, 0)  # the highest it read in an answer, in this start
+    wsession: int | None = 0  # the newest session of the watcher that the holder heard from
     got: Version = (0, 0)  # the watcher's
-    values: frozenset[object] = frozenset()  # holder to watcher
-    answers: frozenset[object] = frozenset()  # watcher to holder
+    session: int = 0  # of the watcher: it counts its restarts
+    holder_restarts: int = 0
+    top: Version = (0, 0)  # the highest version that the holder made
+    values: frozenset[object] = frozenset()  # holder to watcher: a version
+    answers: frozenset[object] = frozenset()  # watcher to holder: a session and a version
     went_back: bool = False
+    reused: bool = False  # the holder made a version that it made before
 
 
 def _put_values(w: World, values: frozenset[object]) -> World:
@@ -75,7 +90,14 @@ def _put_answers(w: World, answers: frozenset[object]) -> World:
 def _change(rules: Rules) -> Action[World]:
     def apply(w: World) -> World:
         count = w.count + 1
-        return replace(w, count=count, values=w.values | {(w.start, count)})
+        version = (w.start, count)
+        return replace(
+            w,
+            count=count,
+            top=max(w.top, version),
+            reused=w.reused or version <= w.top,
+            values=w.values | {version},
+        )
 
     return Action("change", lambda w: w.count < rules.versions, apply, fair="weak")
 
@@ -84,9 +106,38 @@ def _restart(rules: Rules) -> Action[World]:
     """The holder restarts: it counts from 0 and knows nothing of the watcher."""
 
     def apply(w: World) -> World:
-        return replace(w, start=w.start + 1, count=0, answered=None)
+        start = w.start + 1 if rules.starts_rise else w.start
+        return replace(
+            w,
+            start=start,
+            count=0,
+            answered=None,
+            wsession=None,
+            holder_restarts=w.holder_restarts + 1,
+        )
 
-    return Action("restart", lambda w: w.start < rules.restarts, apply)
+    return Action("restart", lambda w: w.holder_restarts < rules.restarts, apply)
+
+
+def _watcher_restart(rules: Rules) -> Action[World]:
+    """The watcher restarts: it has no value, and a new session."""
+
+    def apply(w: World) -> World:
+        return replace(w, got=(0, 0), session=w.session + 1)
+
+    return Action("watcher_restart", lambda w: w.session < rules.watcher_restarts, apply)
+
+
+def _refresh(rules: Rules) -> Action[World]:
+    """The watcher sends its session and version again, also when it has no value yet."""
+
+    def guard(w: World) -> bool:
+        return rules.refreshes and (w.session, w.got) not in w.answers
+
+    def apply(w: World) -> World:
+        return replace(w, answers=w.answers | {(w.session, w.got)})
+
+    return Action("refresh", guard, apply, fair="weak")
 
 
 def _resend(rules: Rules) -> Action[World]:
@@ -106,15 +157,29 @@ def _take(rules: Rules) -> Callable[[World, object], World]:
         version = cast("Version", message)
         newer = version > w.got if rules.counts_starts else version[1] > w.got[1]
         got = version if newer or not rules.takes_only_higher else w.got
-        return replace(w, got=got, went_back=w.went_back or got < w.got, answers=w.answers | {got})
+        answer = (w.session, got)
+        return replace(
+            w,
+            got=got,
+            went_back=w.went_back or got < w.got,
+            answers=w.answers | {answer},
+        )
 
     return deliver
 
 
-def _read_answer(w: World, message: object) -> World:
-    version = cast("Version", message)
-    highest = version if w.answered is None else max(w.answered, version)
-    return replace(w, answered=highest)
+def _read_answer(rules: Rules) -> Callable[[World, object], World]:
+    def read(w: World, message: object) -> World:
+        session, version = cast("tuple[int, Version]", message)
+        if rules.tracks_session and w.wsession is not None:
+            if session < w.wsession:
+                return w  # an answer of a watcher that restarted since
+            if session > w.wsession:
+                return replace(w, wsession=session, answered=version)
+        highest = version if w.answered is None else max(w.answered, version)
+        return replace(w, wsession=session if w.wsession is None else w.wsession, answered=highest)
+
+    return read
 
 
 def _invariants() -> dict[str, Callable[[World], bool]]:
@@ -122,7 +187,11 @@ def _invariants() -> dict[str, Callable[[World], bool]]:
         """The watcher's version never gets lower."""
         return not w.went_back
 
-    return {"never-goes-back": never_goes_back}
+    def versions_are_new(w: World) -> bool:
+        """The holder never makes a version that it made before."""
+        return not w.reused
+
+    return {"never-goes-back": never_goes_back, "versions-are-new": versions_are_new}
 
 
 def network_model(rules: Rules | None = None) -> Model[World]:
@@ -131,7 +200,18 @@ def network_model(rules: Rules | None = None) -> Model[World]:
     messages = [
         (start, count) for start in range(rules.restarts + 1) for count in range(rules.versions + 1)
     ]
-    actions = [_change(rules), _restart(rules), _resend(rules)]
+    answers = [
+        (session, version)
+        for session in range(rules.watcher_restarts + 1)
+        for version in [(0, 0), *messages]
+    ]
+    actions = [
+        _change(rules),
+        _restart(rules),
+        _watcher_restart(rules),
+        _refresh(rules),
+        _resend(rules),
+    ]
     actions += channel_actions(
         messages=messages,
         get=lambda w: w.values,
@@ -142,10 +222,10 @@ def network_model(rules: Rules | None = None) -> Model[World]:
         name="value",
     )
     actions += channel_actions(
-        messages=messages,
+        messages=answers,
         get=lambda w: w.answers,
         put=_put_answers,
-        deliver=_read_answer,
+        deliver=_read_answer(rules),
         lossy=rules.lossy,
         duplicating=rules.duplicating,
         name="answer",
@@ -164,7 +244,7 @@ def check_safety(rules: Rules | None = None) -> Result[World]:
 
 
 def check_arrives(rules: Rules | None = None) -> LivenessResult[World]:
-    """After the last restart the watcher ends with the last version.
+    """After the last restart of either side the watcher ends with the last version.
 
     It does on a network that does not lose a message for ever. A message that is in flight again and again arrives at some point (strong fairness of each
     delivery). Without that, no protocol gets anything through.
@@ -174,9 +254,11 @@ def check_arrives(rules: Rules | None = None) -> LivenessResult[World]:
     deliveries = [a.name for a in model.actions or () if ":deliver:" in a.name]
     return check_liveness(
         model,
-        goal=lambda w: w.got == (rules.restarts, rules.versions),
-        leadsto_from=lambda w: w.start == rules.restarts,
-        fair=["change", "resend"],
+        goal=lambda w: w.got == (w.start, rules.versions),
+        leadsto_from=lambda w: (
+            w.holder_restarts == rules.restarts and w.session == rules.watcher_restarts
+        ),
+        fair=["change", "resend", "refresh"],
         fair_strong=deliveries,
     )
 

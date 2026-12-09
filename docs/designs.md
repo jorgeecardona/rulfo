@@ -35,16 +35,25 @@ uv run pytest -q tests/test_network_model.py
 - N2. The holder sends its newest version again until the watcher answered with it.
 - N3. A version is the number of the holder's start, then the count within that start. A later
   start is newer, whatever the count.
+- N4. Each answer carries the watcher's session: a number that is higher after each restart of the
+  watcher. The holder keeps the answers of the newest session it has heard from, and drops an
+  answer of an older one.
+- N5. The watcher sends its answer again and again, also when it has no value yet. A lost answer
+  and a restart are then noticed without any other message.
+- N6. The number of the holder's start is higher after each restart: a clock that never goes back,
+  not a count that starts again.
 
 ### What it checks
 
 The network is `musil.channels`: any message in flight can arrive next, can be lost, and can arrive
-more than once. The holder changes the value 1 or 2 times in each start, and can restart.
+more than once. The holder changes the value once or twice in each start, and can restart. The
+watcher can restart too, and then has no value.
 
 | Property | Statement | Fails without |
 |---|---|---|
 | Never goes back | The watcher's version never gets lower. It says N1 again. | N1 |
-| Arrives | After the last restart, the watcher ends with the last version. | N2, N3 |
+| Versions are new | The holder never makes a version that it made before. | N6 |
+| Arrives | After the last restart of either side, the watcher ends with the last version. | N2, N3, N4, N5 |
 
 "Arrives" holds when a message that is sent again and again arrives at some point. On a network
 that loses every message nothing arrives.
@@ -53,9 +62,10 @@ that loses every message nothing arrives.
 
 - Real time: how often the holder sends again, and how much traffic that is.
 - A network that changes bytes, and anyone who sends false messages.
-- Where the number of a start comes from. It must be higher after each restart: a number stored
-  on disk, or a clock that never goes back.
-- A new connection, more than one key or watcher, and a value above one datagram.
+- Where the number of a start comes from (N6). The wall clock in microseconds when the `Store` is
+  made is the plan. `Peer` uses a clock that restarts at boot, which is wrong here.
+- More than one key or watcher, and a value above one datagram.
+- How often the watcher repeats its answer, and how much traffic that is.
 
 ## stored queue
 
