@@ -37,6 +37,14 @@ class Config:
             above it is refused. Used only with a ``Store``.
         max_value: Largest value this side accepts for a watch. A larger one is a protocol
             error: the connection is closed.
+        max_bodies: Bodies in chunks that this side takes at a time, and the switch for them:
+            above 0, this side also sends a ``Body``. 0 turns bodies in chunks off.
+        max_body: Largest body in chunks this side takes. A larger offer is refused, and the
+            requester gets ``busy`` with ``too_large``.
+        body_bytes: Memory for bodies in chunks, for all the bodies that wait or run on this side.
+            Room for the whole body is taken when the offer arrives, and given back when the
+            handler ends. An offer that does not fit is refused as busy.
+        chunk: The most bytes of one chunk this side sends, 1 to 262144.
     """
 
     max_length: int = 16 * _MIB
@@ -56,6 +64,10 @@ class Config:
     max_watches: int = 64
     max_watched: int = 64
     max_value: int = _MIB
+    max_bodies: int = 0
+    max_body: int = 64 * _MIB
+    body_bytes: int = 256 * _MIB
+    chunk: int = 256 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,6 +238,19 @@ class Ended:
     id: bytes
     outcome: Outcome
     replies: int
+    too_large: bool = False
+    """The other side refused the body in chunks as too large: do not send it again."""
+
+
+@dataclass(frozen=True, slots=True)
+class Failed:
+    """A request of this side cannot go on, and has no outcome: ``reason`` says why.
+
+    The request is closed. Do not use its id again.
+    """
+
+    id: bytes
+    reason: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,6 +321,7 @@ Event = (
     | Closed
     | ReplyReceived
     | Ended
+    | Failed
     | RequestReceived
     | StopReceived
     | ValueReceived

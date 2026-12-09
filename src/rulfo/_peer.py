@@ -22,6 +22,7 @@ from rulfo._types import (
     Config,
     Ended,
     Event,
+    Failed,
     Outcome,
     Overloaded,
     PeerClosed,
@@ -1036,6 +1037,11 @@ class Peer:
                     pending = self._pending.pop(request_id, None)
                     if pending is not None and not pending.future.done():
                         pending.future.set_result(Result(outcome, tuple(pending.replies)))
+                    self._notify()
+                case Failed(request_id, reason):
+                    pending = self._pending.pop(request_id, None)
+                    if pending is not None and not pending.future.done():
+                        pending.future.set_exception(CallError(reason))
                     self._notify()
                 case RequestReceived():
                     self._start(event)

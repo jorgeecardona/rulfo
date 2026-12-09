@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from rulfo._body import Body
 from rulfo._core import ffi, lib
 from rulfo._store import Store
 from rulfo._types import (
@@ -15,6 +16,7 @@ from rulfo._types import (
     Config,
     Ended,
     Event,
+    Failed,
     Outcome,
     Ready,
     ReplyReceived,
@@ -47,8 +49,42 @@ class _Open:
     """A request of this side without an outcome, kept to send it again."""
 
     key: bytes
-    body: bytes
+    body: bytes | Body
     deadline: int
+
+
+@dataclass(slots=True)
+class Room:
+    """Memory for bodies in chunks, shared by every ``PeerState`` that uses it.
+
+    ``limit`` is ``Config.body_bytes``. ``Server`` makes one for all its clients.
+    """
+
+    limit: int
+    used: int = 0
+
+    def take(self, size: int) -> bool:
+        """Takes ``size`` bytes if they fit."""
+        if self.used + size > self.limit:
+            return False
+        self.used += size
+        return True
+
+    def give_back(self, size: int) -> None:
+        """Gives back what ``take`` took."""
+        self.used -= size
+
+
+@dataclass(slots=True)
+class _Held:
+    """A body in chunks that this side takes as the replier, until the last byte arrives."""
+
+    key: str
+    deadline: int
+    repeat: bool
+    total: int
+    room: Room
+    data: bytearray = field(default_factory=bytearray)
 
 
 @dataclass(slots=True)
@@ -59,6 +95,8 @@ class _Taken:
     replies: list[tuple[int, bytes]] | None
     size: int = 0
     stopped: bool = False  # a STOP was read: the core keeps the id also after a refusal
+    room: Room | None = None  # where the body in chunks of this request is counted
+    reserved: int = 0
 
 
 @dataclass(eq=False)
@@ -72,6 +110,8 @@ class Ids:
     core: _CData = None
     memory: _CData = None  # what ``core`` points into
     taken: dict[bytes, _Taken] = field(default_factory=dict[bytes, _Taken])
+    # The bodies in chunks that arrive, with the bytes they have.
+    held: dict[bytes, _Held] = field(default_factory=dict[bytes, _Held])
     stored: int = 0  # bytes counted for replies kept to be sent again
     # A heap of (deadline, id) with stored replies.
     free_at: list[tuple[int, bytes]] = field(default_factory=list[tuple[int, bytes]])
@@ -142,6 +182,12 @@ def _config(config: Config, *, holds: bool) -> _CData:
     if config.max_value < 0:
         msg = "max_value cannot be negative"
         raise ValueError(msg)
+    if min(config.max_bodies, config.body_bytes) < 0 or config.max_body < 1:
+        msg = "max_bodies and body_bytes are 0 or more, and max_body is 1 or more"
+        raise ValueError(msg)
+    if not 1 <= config.chunk <= lib.RF_CHUNK_MAX:
+        msg = f"chunk is 1 to {lib.RF_CHUNK_MAX}"
+        raise ValueError(msg)
     try:
         made.max_length = config.max_length
         made.handshake_ms = round(config.handshake * 1000)
@@ -154,6 +200,7 @@ def _config(config: Config, *, holds: bool) -> _CData:
         made.max_watches = config.max_watches
         # Without a store this side cannot answer a WATCH: its preface has no values bit.
         made.max_watched = config.max_watched if holds else 0
+        made.max_bodies = config.max_bodies
     except OverflowError as error:
         msg = f"a setting is out of range: {config}"
         raise ValueError(msg) from error
@@ -185,6 +232,8 @@ class PeerState:
         config: The settings.
         store: The values this side holds for the other party. Many ``PeerState`` can share one.
         ids: Used by ``Server``: the ids that the ``PeerState`` objects of one party share.
+        room: Used by ``Server``: the memory for bodies in chunks that its ``PeerState`` objects
+            share. Without it the object has ``Config.body_bytes`` for itself.
         on_due: Called each time a watch is marked as due: inside ``Store.put`` and
             ``Store.remove``, and inside ``receive`` for a WATCH. It must not raise.
 
@@ -200,6 +249,7 @@ class PeerState:
         store: Store | None = None,
         on_due: Callable[[], None] | None = None,
         ids: Ids | None = None,
+        room: Room | None = None,
     ) -> None:
         self.config = config or Config()
         if store is not None and store.max_value > self.config.max_length:
@@ -219,6 +269,10 @@ class PeerState:
         else:
             status = lib.rf_peer_init_shared(self._memory, size, settings, ids.core, made)
         self._ids = ids or Ids()
+        self._room = room or Room(self.config.body_bytes)
+        self._sendable: dict[bytes, None] = {}  # open requests with a body that may send a chunk
+        self._offset = ffi.new("uint64_t *")
+        self._length = ffi.new("size_t *")
         self._answering = 0  # ids of which this state got the newest copy
         if status != lib.RF_OK:
             raise _fail(status)
@@ -269,6 +323,25 @@ class PeerState:
         return bool(lib.rf_capabilities(self._peer) & lib.RF_CAP_STOP)
 
     @property
+    def takes_chunks(self) -> bool:
+        """Whether the other side takes bodies in chunks: its preface has the chunks bit.
+
+        False without a connection, before the other side's first bytes arrived, and when the
+        other side has ``Config.max_bodies`` 0.
+        """
+        return bool(lib.rf_capabilities(self._peer) & lib.RF_CAP_CHUNKS)
+
+    @property
+    def sends_chunks(self) -> bool:
+        """Whether a call of ``send_chunk`` may queue a chunk now."""
+        return bool(self._sendable)
+
+    @property
+    def held_bytes(self) -> int:
+        """Bytes counted for the bodies in chunks that arrive or wait for their handler."""
+        return self._room.used
+
+    @property
     def open_requests(self) -> int:
         """Requests of this side without an outcome."""
         return len(self._open)
@@ -279,7 +352,7 @@ class PeerState:
 
         Dropping an idle object loses nothing.
         """
-        held = self._open or self._answering or self._watches
+        held = self._open or self._answering or self._watches or self._ids.held
         return not held and not lib.rf_stops_waiting(self._peer)
 
     @property
@@ -306,7 +379,10 @@ class PeerState:
     def open_bytes(self) -> int:
         """Bytes of the keys and bodies kept to send open requests again, with their headers."""
         return sum(
-            lib.RF_HEADER_SIZE + len(kept.key) + len(kept.body) for kept in self._open.values()
+            lib.RF_HEADER_SIZE
+            + len(kept.key)
+            + (lib.RF_OFFER_SIZE if isinstance(kept.body, Body) else len(kept.body))
+            for kept in self._open.values()
         )
 
     @property
@@ -394,7 +470,7 @@ class PeerState:
         self,
         request_id: bytes,
         key: str,
-        body: bytes,
+        body: bytes | Body,
         deadline: int,
         now: int,
         *,
@@ -405,7 +481,10 @@ class PeerState:
         Args:
             request_id: 16 bytes that no other request uses.
             key: Which handler runs it. Not empty.
-            body: The bytes for the handler.
+            body: The bytes for the handler. A ``Body`` goes in chunks: call ``send_chunk`` while
+                ``sends_chunks`` is true. The call needs ``Config.max_bodies`` above 0, and the
+                other side takes chunks (``takes_chunks``) once its preface arrived. Without a
+                connection the call raises, as for any request.
             deadline: When the request expires.
             now: The time of this call.
             sent_before: An earlier copy of this id was sent, for example by another process,
@@ -414,11 +493,13 @@ class PeerState:
         Raises:
             ValueError: A key or a length that the wire format refuses.
             CallError: The connection cannot be used, the deadline has passed, too many requests
-                are open, or the id is open.
+                are open, the id is open, or a ``Body`` cannot be sent to this other side.
         """
         if request_id in self._open:
             raise CallError(_STATUS[lib.RF_ERR_STATE])
-        kept = _Open(key.encode(), _copy(body), deadline)
+        if isinstance(body, Body):
+            self._check_chunks()
+        kept = _Open(key.encode(), body if isinstance(body, Body) else _copy(body), deadline)
         status = self._send_request(request_id, kept, now, repeat=sent_before)
         if status != lib.RF_OK:
             raise _fail(status)
@@ -446,6 +527,7 @@ class PeerState:
         else:
             lib.rf_abandon(self._peer, ident[0])
         self._open.pop(request_id, None)
+        self._sendable.pop(request_id, None)
 
     def reply(self, request_id: bytes, body: bytes, *, error: bool = False) -> None:
         """Sends one reply to a received request, or only stores it when there is no connection.
@@ -480,6 +562,7 @@ class PeerState:
         status = self._write(lambda header: lib.rf_end(self._peer, ident[0], header))
         if status not in (lib.RF_OK, lib.RF_OFFLINE, lib.RF_DROPPED):
             raise _fail(status)
+        self._free_room(request_id)
 
     def give_up(self, request_id: bytes) -> None:
         """Closes a received request that did not finish. Nothing is sent, now or on a repeat.
@@ -496,6 +579,7 @@ class PeerState:
         taken = self._ids.taken.get(request_id)
         if taken is not None:
             self._unstore(taken)
+        self._free_room(request_id)
 
     def refuse(self, request_id: bytes, *, no_handler: bool = False) -> None:
         """Refuses a received request before its first reply, instead of running it.
@@ -512,6 +596,7 @@ class PeerState:
         if status not in (lib.RF_OK, lib.RF_DROPPED):
             raise _fail(status)
         taken = self._ids.taken.get(request_id)
+        self._free_room(request_id)
         if taken is not None and taken.stopped:
             self._unstore(taken)
         else:
@@ -601,6 +686,7 @@ class PeerState:
 
     def _reset(self) -> None:
         self._ready = False
+        self._sendable.clear()  # a chunk waits for the ACK of the next connection
         self._in.clear()
         self._out.clear()
         self._link_ended()
@@ -620,6 +706,7 @@ class PeerState:
     def _closed(self, status: int, events: list[Event]) -> None:
         """The connection is over for the core. The caller still calls ``disconnected``."""
         self._ready = False
+        self._sendable.clear()
         self._out.clear()
         self._link_ended()
         events.append(Closed(_STATUS[status]))
@@ -692,19 +779,22 @@ class PeerState:
         ident = _id(request_id)
         key = ffi.from_buffer("uint8_t[]", kept.key)
         wire_key = ffi.new("rf_bytes *", {"ptr": key, "len": len(kept.key)})
+        if isinstance(kept.body, Body):
+            return self._send_offer(ident, wire_key, kept, kept.body, now, repeat=repeat)
+        body = kept.body
         return self._write(
             lambda header: lib.rf_request(
                 self._peer,
                 ident[0],
                 wire_key[0],
-                len(kept.body),
+                len(body),
                 kept.deadline,
                 repeat,
                 now,
                 header,
             ),
             kept.key,
-            kept.body,
+            body,
         )
 
     def _send_watch(self, watch_id: bytes, key: bytes) -> int:
@@ -715,7 +805,7 @@ class PeerState:
             lambda header: lib.rf_watch(self._peer, ident[0], wire_key[0], header), key
         )
 
-    def _handle(self, now: int, events: list[Event]) -> None:  # noqa: C901, PLR0912
+    def _handle(self, now: int, events: list[Event]) -> None:  # noqa: C901, PLR0912, PLR0915
         """Acts on the event of the core: gives it to the caller, or answers it here."""
         event = self._event
         kind = event.kind
@@ -724,6 +814,7 @@ class PeerState:
         request_id = bytes(event.id.bytes)
         if kind == lib.RF_EV_READY:
             self._ready = True
+            self._fail_bodies(events)
             events.append(Ready())
         elif kind == lib.RF_EV_CLOSE:
             self._closed(event.status, events)
@@ -732,11 +823,11 @@ class PeerState:
             events.append(ReplyReceived(request_id, event.number, _bytes(event.body), error))
         elif kind == lib.RF_EV_OUTCOME:
             self._open.pop(request_id, None)
-            events.append(Ended(request_id, _OUTCOMES[event.outcome], event.number))
+            self._sendable.pop(request_id, None)
+            too_large = event.flags == lib.RF_END_TOO_LARGE
+            events.append(Ended(request_id, _OUTCOMES[event.outcome], event.number, too_large))
         elif kind == lib.RF_EV_RESEND:
-            status = self._send_request(request_id, self._open[request_id], now, repeat=True)
-            if status not in (lib.RF_OK, lib.RF_ERR_EXPIRED):
-                raise _fail(status)
+            self._resend(request_id, now)
         elif kind == lib.RF_EV_REQUEST:
             self._take(request_id, event.deadline)
             events.append(
@@ -748,6 +839,14 @@ class PeerState:
                     bool(event.flags & lib.RF_REQUEST_REPEAT),
                 )
             )
+        elif kind == lib.RF_EV_BODY_START:
+            self._body_start(request_id)
+        elif kind == lib.RF_EV_BODY_DATA:
+            self._body_data(request_id, events)
+        elif kind == lib.RF_EV_BODY_ACK:
+            self._sendable[request_id] = None
+        elif kind == lib.RF_EV_BODY_DROPPED:
+            self._drop_held(request_id)
         elif kind == lib.RF_EV_REPEAT:
             self._send_again(request_id)
         elif kind == lib.RF_EV_FORGOT:
@@ -835,6 +934,7 @@ class PeerState:
         taken = self._ids.taken.pop(request_id, None)
         if taken is not None:
             self._unstore(taken)
+            self._give_back(taken)
 
     def _send_again(self, request_id: bytes) -> None:
         """Sends every stored reply and the end, or nothing when they are not stored."""
@@ -855,3 +955,173 @@ class PeerState:
         status = self._write(lambda header: lib.rf_end_again(self._peer, ident[0], header))
         if status not in (lib.RF_OK, lib.RF_ERR_STATE):  # ERR_STATE: not ended yet
             raise _fail(status)
+
+    def _check_chunks(self) -> None:
+        """A ``Body`` needs bodies in chunks on this side, and on the other side when it is known."""
+        if self.config.max_bodies == 0:
+            msg = "this side takes no bodies in chunks: set Config.max_bodies"
+            raise CallError(msg)
+        if self._ready and not self.takes_chunks:
+            msg = "the other side takes no bodies in chunks"
+            raise CallError(msg)
+
+    def _send_offer(  # noqa: PLR0913
+        self, ident: _CData, wire_key: _CData, kept: _Open, body: Body, now: int, *, repeat: bool
+    ) -> int:
+        """Queues the REQUEST that offers ``body``: the header, the key and the offer."""
+        self._flush()
+        offer = ffi.new("uint8_t[]", lib.RF_OFFER_SIZE)
+        status = lib.rf_request_chunked(
+            self._peer,
+            ident[0],
+            wire_key[0],
+            body.size,
+            body.tag,
+            kept.deadline,
+            repeat,
+            now,
+            self._header,
+            offer,
+        )
+        if status == lib.RF_OK:
+            self._out += ffi.buffer(self._header)
+            self._out += kept.key
+            self._out += ffi.buffer(offer)
+        return status
+
+    def _resend(self, request_id: bytes, now: int) -> None:
+        """A connection is ready: sends an open request again, as a copy marked as sent again."""
+        status = self._send_request(request_id, self._open[request_id], now, repeat=True)
+        if status not in (lib.RF_OK, lib.RF_ERR_EXPIRED):
+            raise _fail(status)
+
+    def _fail_bodies(self, events: list[Event]) -> None:
+        """A connection is ready to a side that takes no chunks: closes the requests with a body."""
+        if self.takes_chunks:
+            return
+        for request_id, kept in list(self._open.items()):
+            if isinstance(kept.body, Body):
+                del self._open[request_id]
+                lib.rf_abandon(self._peer, _id(request_id)[0])
+                events.append(Failed(request_id, "the other side takes no bodies in chunks"))
+
+    def send_chunk(self, now: int) -> bool:
+        """Queues the next chunk of one open request with a ``Body``. False: none can go now.
+
+        Call it while ``sends_chunks`` is true and the transport has room for one chunk. One call
+        queues one chunk of at most ``Config.chunk`` bytes, for the requests in turn. A chunk is
+        sent only after the ACK of this connection, and at most a window of 1 MiB beyond the last
+        ACK, so the call returns false until the other side takes more.
+
+        Raises:
+            BodyChanged: The ``Body`` of the request cannot be read: the request is still open.
+                Call ``abandon`` for it.
+        """
+        while self._sendable:
+            request_id = next(iter(self._sendable))
+            del self._sendable[request_id]
+            kept = self._open.get(request_id)
+            if kept is None or not isinstance(kept.body, Body):
+                continue
+            self._flush()
+            status = lib.rf_body_next(
+                self._peer,
+                _id(request_id)[0],
+                self.config.chunk,
+                now,
+                self._offset,
+                self._length,
+                self._header,
+            )
+            if status == lib.RF_OK:
+                data = kept.body.read(self._offset[0], self._length[0])
+                self._out += ffi.buffer(self._header)
+                self._out += data
+                self._sendable[request_id] = None  # the next one of the others goes first
+                return True
+            if status not in (
+                lib.RF_BODY_WAIT,
+                lib.RF_ERR_NOT_READY,
+                lib.RF_ERR_UNKNOWN_ID,
+                lib.RF_ERR_EXPIRED,
+            ):
+                raise _fail(status)
+        return False
+
+    def _body_start(self, request_id: bytes) -> None:
+        """An offer of a body in chunks, on a new connection or the first time."""
+        event = self._event
+        total, number = event.total, event.number
+        held = self._ids.held.get(request_id)
+        if number == 0 and held is not None:  # the body starts again: nothing of it is kept
+            self._drop_held(request_id)
+            held = None
+        if held is None:
+            if number != 0:  # the core has bytes that this side does not
+                self._refuse_body(request_id, lib.RF_END_BUSY)
+                return
+            if total > self.config.max_body:
+                self._refuse_body(request_id, lib.RF_END_TOO_LARGE)
+                return
+            if not self._room.take(total):
+                self._refuse_body(request_id, lib.RF_END_BUSY)
+                return
+            held = _Held(
+                _bytes(event.key).decode(),
+                event.deadline,
+                bool(event.flags & lib.RF_REQUEST_REPEAT),
+                total,
+                self._room,
+            )
+            self._ids.held[request_id] = held
+        elif number != len(held.data):  # the core and this layer disagree: start over
+            self._refuse_body(request_id, lib.RF_END_BUSY)
+            return
+        held.repeat = bool(event.flags & lib.RF_REQUEST_REPEAT)
+
+    def _body_data(self, request_id: bytes, events: list[Event]) -> None:
+        """Bytes of a body in chunks: keeps them, and gives the request when it is whole."""
+        event = self._event
+        held = self._ids.held.get(request_id)
+        if held is None or event.number != len(held.data):
+            self._refuse_body(request_id, lib.RF_END_BUSY)
+            return
+        held.data += ffi.buffer(event.body.ptr, event.body.len)
+        status = lib.rf_body_taken(self._peer, _id(request_id)[0], len(held.data))
+        if status != lib.RF_OK:
+            raise _fail(status)
+        if not event.flags & lib.RF_BODY_LAST:
+            return
+        del self._ids.held[request_id]
+        self._take(request_id, held.deadline)
+        taken = self._ids.taken[request_id]
+        taken.room, taken.reserved = held.room, held.total  # until the handler ends
+        events.append(
+            RequestReceived(request_id, held.key, bytes(held.data), held.deadline, held.repeat)
+        )
+
+    def _refuse_body(self, request_id: bytes, flag: int) -> None:
+        """Refuses a body in chunks that is not whole: the core forgets the id."""
+        self._drop_held(request_id)
+        ident = _id(request_id)
+        status = self._write(lambda header: lib.rf_refuse(self._peer, ident[0], flag, header))
+        if status not in (lib.RF_OK, lib.RF_DROPPED, lib.RF_ERR_UNKNOWN_ID):
+            raise _fail(status)
+
+    def _drop_held(self, request_id: bytes) -> None:
+        """Drops the bytes of a body that is over before it was whole, and its room."""
+        held = self._ids.held.pop(request_id, None)
+        if held is not None:
+            held.room.give_back(held.total)
+
+    def _free_room(self, request_id: bytes) -> None:
+        """The handler of a request with a body in chunks ended: its room is free."""
+        taken = self._ids.taken.get(request_id)
+        if taken is not None:
+            self._give_back(taken)
+
+    @staticmethod
+    def _give_back(taken: _Taken) -> None:
+        if taken.room is not None:
+            taken.room.give_back(taken.reserved)
+            taken.room, taken.reserved = None, 0
