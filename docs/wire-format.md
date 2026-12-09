@@ -3,7 +3,8 @@
 This page defines the bytes two rulfo peers exchange. Version 1. It covers the `request`
 operation and the PING of the link check (see [Operations](operations.md)). The frames of
 [`latest`](#latest), of [large bodies in chunks](#chunks) and of
-[bodies of unknown length](#bodies-of-unknown-length) have sections of their own.
+[bodies of unknown length](#bodies-of-unknown-length) have sections of their own. The
+[datagrams](#datagrams) of `latest` over UDP are designed here and not built.
 
 ## Transport
 
@@ -257,6 +258,74 @@ Protocol errors, added:
 - an empty DATA without the end flag
 - ACK with the done flag for a body of known length, before the end was sent, or with a number
   other than the length of the body
+
+## Datagrams
+
+!!! warning "Not built"
+    The bytes are fixed here before the code. No program can send them yet.
+
+This section has the bytes of [`latest`](designs.md#network) over UDP. A datagram is not a stream:
+it can be lost, repeated and reordered, and nothing opens or closes a connection. Requests,
+replies, STOP, chunks and streams stay on an ordered stream.
+
+A datagram is not sent on a stream and a stream peer never reads one, so it needs no capability bit
+and the preface of a stream does not change. An addition to the datagram bytes raises the datagram
+version, because a peer drops a kind or flag that it does not know.
+
+One datagram is one frame, at most 1200 bytes:
+
+| Offset | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 4 | magic | `52 55 4C 44` (`RULD`) |
+| 4 | 1 | version | `1` |
+| 5 | 3 | reserved | `0` |
+| 8 | 8 | epoch | the holder's start (VALUE), or the watcher's session (WATCH, UNWATCH) |
+| 16 | 32 | frame header | as in [Frame](#frame) |
+| 48 | | key and body | as in [Frame](#frame) |
+
+`length` in the frame header is the number of bytes after the header, so the datagram is
+`48 + length` bytes long.
+
+The epoch is a number that is higher after each restart of the sender, taken from the wall clock in
+microseconds. It is never `0`. The holder's epoch is its start (rule N6). The watcher's epoch is
+its session (rule N4): the time at which it began the watch.
+
+Only the three kinds of [`latest`](#latest) are sent. The rules of `latest` about the watch id, the
+body of WATCH and capability bit 2 do not apply. These do:
+
+| Kind | Sender | Argument | Flags | Body |
+|---|---|---|---|---|
+| WATCH | watcher | `0` | none | 16 bytes: the start and then the count of the version the watcher has, 8 bytes each. Both `0` before any VALUE |
+| VALUE | holder | the count within the holder's start | bit 0: the key has no value. bit 1: refused, the watch is over, argument `0`. bit 2: current, the watcher has this version, no body | the value |
+| UNWATCH | watcher | `0` | none | none |
+
+The version of a value is the pair of the epoch and the argument of its VALUE. A later epoch is
+newer, whatever the argument (rule N3). "Higher" always means the pair. A key with no value has the
+version of its start and the count `0`: the watcher takes it and answers with it. A VALUE with
+bit 2 has no key.
+
+The id of the three is the watch id: 16 bytes from a cryptographic random generator, chosen by
+the watcher for each watch when it begins it. A watcher that restarts chooses a new id. A WATCH
+for an id that the holder knows is the watcher's answer (rule N5), not an error. The holder drops
+a WATCH for a known id with another key.
+
+The holder sends its VALUE to the address that the newest datagram of that watch came from. A
+holder that has `max_watched` watches answers a new WATCH with a VALUE marked refused.
+
+The key and body of one datagram are at most 1152 bytes together. A holder that is asked to
+send a value above that raises `ValueError`, and sends nothing.
+
+A peer drops a datagram, with no reply and no error, when:
+
+- it is shorter than 48 bytes, or longer than 1200
+- the magic is wrong, the version is not `1` or a reserved byte is not `0`
+- `length` is not the rest of the datagram
+- the kind is not WATCH, VALUE or UNWATCH, or the frame breaks a rule of [`latest`](#latest) or of
+  the table above, a flag that the kind does not have included
+- the epoch is `0`, or lower than the newest one that it read for that watch id, in a VALUE, a
+  WATCH or an UNWATCH
+- a VALUE has a version that is not higher than the one the watcher has, and is not the same one
+  with bit 2 (rule N1)
 
 ## Open questions
 

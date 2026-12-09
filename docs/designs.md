@@ -41,7 +41,18 @@ uv run pytest -q tests/test_network_model.py
 - N5. The watcher sends its answer again and again, also when it has no value yet. A lost answer
   and a restart are then noticed without any other message.
 - N6. The number of the holder's start is higher after each restart: a clock that never goes back,
-  not a count that starts again.
+  not a count that starts again. A holder that reads a WATCH with a start above its own takes that
+  start plus 1 as its own, because its clock went back.
+- N7. The holder sends one VALUE for each WATCH that is behind its newest version, and one when
+  the value changes. After a WATCH whose body names the holder's current start, which proves that
+  the address reads the holder's datagrams, it also sends again after 50 ms, doubling up to 1 s,
+  while the answer is behind, at most 8 times. A WATCH that is up to date gets a VALUE marked
+  current, with no key and no body. A watch that sent nothing for `silence` is forgotten.
+- N8. The watcher sends its WATCH every `refresh` (1 s), also with no value. A watch is live while
+  the holder sent a VALUE for it within `silence`.
+
+The bytes are in [Wire format](wire-format.md#datagrams). A datagram has at most 1152 bytes of key
+and body. N7 and N8 are about time: the model does not check them.
 
 ### What it checks
 
@@ -60,7 +71,8 @@ that loses every message nothing arrives.
 
 ### What it does not prove
 
-- Real time: how often the holder sends again, and how much traffic that is.
+- Real time (N7, N8): the times, and how much traffic they make. There is no congestion control.
+- The rule of N6 for a clock that went back, and the cap of 8 resends in N7.
 - A network that changes bytes, and anyone who sends false messages.
 - Where the number of a start comes from (N6). The wall clock in microseconds when the `Store` is
   made is the plan. `Peer` uses a clock that restarts at boot, which is wrong here.
