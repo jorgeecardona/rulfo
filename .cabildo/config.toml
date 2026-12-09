@@ -1,0 +1,7 @@
+# cabildo per-repo config.
+# Run git's own pre-push hook (.githooks/pre-push: version check and make check) on cabildo
+# pushes too. The hooks hold the checks, not cabildo.
+[push]
+verify = true
+# make check takes about 7 minutes, more when the machine is loaded.
+timeout_s = 1200
