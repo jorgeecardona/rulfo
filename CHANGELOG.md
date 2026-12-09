@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.45] - 2026-12-09
+
+### Added
+
+- `request_quorum` sends one task to several parties and returns when enough of them completed
+  it (`REACHED`), when that can no longer happen (`UNREACHABLE`) or at the deadline (`EXPIRED`).
+  It says of each party `completed`, `refused` or `unknown`. A party without an answer gets a
+  STOP. A list with one party twice is refused. `Peer.same_party` tells whether two `Peer`
+  objects are one party.
+
 ## [0.1.44] - 2026-12-09
 
 ### Added

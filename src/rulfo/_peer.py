@@ -557,6 +557,10 @@ class Peer:
         """
         return self._state.held_bytes
 
+    def same_party(self, other: Peer) -> bool:
+        """Whether ``other`` is this ``Peer`` or a name of the same party (``Server.party_of``)."""
+        return self is other or self._mates is other._mates
+
     @property
     def idle(self) -> bool:
         """No open request, open watch, running handler, kept id or STOP that waits.

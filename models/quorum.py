@@ -37,6 +37,10 @@ class Rules:
     - ``says_unknown``: a party without an answer is reported as unknown (rule Q6). False reports
       it as refused.
     - ``losses``: how many answers can be lost with their connection.
+    - ``stops``: at the outcome the call sends a STOP to each party without an answer (rule Q7).
+    - ``lost_stops``: how many STOPs can be lost with their connection.
+    - ``twins``: the program names one party twice, in the first two slots.
+    - ``refuses_repeats``: a call that names one party twice raises before it sends (rule Q8).
     """
 
     parties: int = 3
@@ -46,6 +50,10 @@ class Rules:
     ends_once: bool = True
     says_unknown: bool = True
     losses: int = 1
+    stops: bool = True
+    lost_stops: int = 1
+    twins: bool = False
+    refuses_repeats: bool = True
 
 
 @dataclass(frozen=True)
@@ -57,6 +65,8 @@ class Party:
     answer: Answer | None = None
     finished: bool = False  # it completed the task
     refused: bool = False  # it did nothing and never will
+    cancelled: bool = False  # it read a STOP before it ran, so it never will
+    stop: Literal["sent", "read", "lost"] | None = None  # the STOP that the call sent it
 
 
 @dataclass(frozen=True)
@@ -69,6 +79,9 @@ class World:
     report: tuple[Known, ...] | None = None  # what the call says of each party, with the outcome
     first: tuple[Outcome, tuple[Known, ...]] | None = None  # as the program got them
     losses: int = 0
+    stops_lost: int = 0
+    party_of: tuple[int, ...] = ()  # the party behind each slot: a slot named twice shares one
+    raised: bool = False  # the call refused its parties before it sent anything
 
 
 def _put(w: World, i: int, party: Party) -> World:
@@ -122,7 +135,15 @@ def _known(rules: Rules, answer: Answer | None) -> Known:
 
 def _end(rules: Rules, w: World, outcome: Outcome) -> World:
     report = tuple(_known(rules, answer) for answer in w.seen)
-    return replace(w, outcome=outcome, report=report, first=w.first or (outcome, report))
+    parties = w.parties
+    if rules.stops:
+        parties = tuple(
+            replace(party, stop="sent") if seen is None and party.stop is None else party
+            for party, seen in zip(w.parties, w.seen, strict=True)
+        )
+    return replace(
+        w, parties=parties, outcome=outcome, report=report, first=w.first or (outcome, report)
+    )
 
 
 def _receive(rules: Rules, i: int) -> Action[World]:
@@ -149,17 +170,38 @@ def _lose(rules: Rules, i: int) -> Action[World]:
     return Action(f"lose_{i}", guard, apply)
 
 
+def _read_stop(i: int) -> Action[World]:
+    def apply(w: World) -> World:
+        party = w.parties[i]
+        # A party that has not read its request never will. One that runs goes on.
+        return _put(w, i, replace(party, stop="read", waiting=False, cancelled=party.waiting))
+
+    return Action(f"read_stop_{i}", lambda w: w.parties[i].stop == "sent", apply, fair="weak")
+
+
+def _lose_stop(rules: Rules, i: int) -> Action[World]:
+    def guard(w: World) -> bool:
+        return w.parties[i].stop == "sent" and w.stops_lost < rules.lost_stops
+
+    def apply(w: World) -> World:
+        w = _put(w, i, replace(w.parties[i], stop="lost"))
+        return replace(w, stops_lost=w.stops_lost + 1)
+
+    return Action(f"lose_stop_{i}", guard, apply)
+
+
 def _deadline(rules: Rules) -> Action[World]:
     def apply(w: World) -> World:
         return _end(rules, w, "expired")
 
-    return Action("deadline", lambda w: w.outcome is None, apply, fair="weak")
+    return Action("deadline", lambda w: w.outcome is None and not w.raised, apply, fair="weak")
 
 
 def _invariants(rules: Rules) -> dict[str, Callable[[World], bool]]:
     def reached_is_true(w: World) -> bool:
-        """``reached`` means that the number needed completed the task."""
-        return w.outcome != "reached" or sum(p.finished for p in w.parties) >= rules.need
+        """``reached`` means that the number needed of distinct parties completed the task."""
+        done = {w.party_of[i] for i, p in enumerate(w.parties) if p.finished}
+        return w.outcome != "reached" or len(done) >= rules.need
 
     def unreachable_is_true(w: World) -> bool:
         """``unreachable`` means that the number needed can never complete it."""
@@ -179,12 +221,19 @@ def _invariants(rules: Rules) -> dict[str, Callable[[World], bool]]:
         """What the program got never changes."""
         return w.first is None or w.first == (w.outcome, w.report)
 
+    def stopped(w: World) -> bool:
+        """After the outcome and the STOPs, no party waits to run unless its STOP was lost."""
+        if w.outcome is None or any(p.stop == "sent" for p in w.parties):
+            return True
+        return all(not p.waiting or p.stop == "lost" for p in w.parties)
+
     return {
         "reached-is-true": reached_is_true,
         "unreachable-is-true": unreachable_is_true,
         "refused-did-nothing": refused_did_nothing,
         "decided": decided,
         "final": final,
+        "stopped": stopped,
     }
 
 
@@ -200,12 +249,21 @@ def quorum_model(rules: Rules | None = None) -> Model[World]:
             _finish(i),
             _receive(rules, i),
             _lose(rules, i),
+            _read_stop(i),
+            _lose_stop(rules, i),
         ]
+    raised = rules.twins and rules.refuses_repeats
+    party_of = tuple(max(i - 1, 0) if rules.twins else i for i in range(rules.parties))
     return Model(
-        init=World(parties=(Party(),) * rules.parties, seen=(None,) * rules.parties),
+        init=World(
+            parties=(Party(waiting=not raised),) * rules.parties,
+            seen=(None,) * rules.parties,
+            party_of=party_of,
+            raised=raised,
+        ),
         actions=actions,
         invariants=_invariants(rules),
-        terminal=lambda w: w.outcome is not None,
+        terminal=lambda w: w.outcome is not None or w.raised,
     )
 
 
@@ -217,7 +275,7 @@ def check_safety(rules: Rules | None = None) -> Result[World]:
 def check_ends(rules: Rules | None = None) -> LivenessResult[World]:
     """The call ends: the deadline passes at some point."""
     return check_liveness(
-        quorum_model(rules), goal=lambda w: w.outcome is not None, fair=["deadline"]
+        quorum_model(rules), goal=lambda w: w.outcome is not None or w.raised, fair=["deadline"]
     )
 
 

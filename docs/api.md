@@ -33,6 +33,14 @@ Every public name of `rulfo`, from the docstrings. Start with `Peer` for one rem
 
 ::: rulfo.Body
 
+::: rulfo.request_quorum
+
+::: rulfo.Quorum
+
+::: rulfo.QuorumOutcome
+
+::: rulfo.Known
+
 ## Transports
 
 ::: rulfo.Transport

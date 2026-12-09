@@ -12,8 +12,15 @@ from quorum import Rules, World, check_ends, check_safety, quorum_model
 
 @pytest.mark.parametrize(
     "rules",
-    [Rules(), Rules(need=1), Rules(need=3), Rules(parties=4, need=2, losses=2)],
-    ids=["two-of-three", "any", "all", "two-of-four"],
+    [
+        Rules(),
+        Rules(need=1),
+        Rules(need=3),
+        Rules(parties=4, need=2, losses=2),
+        Rules(lost_stops=0),
+        Rules(twins=True),
+    ],
+    ids=["two-of-three", "any", "all", "two-of-four", "no-stop-lost", "one-party-twice"],
 )
 def test_the_design_keeps_every_invariant_and_ends(rules: Rules) -> None:
     assert_ok(check_safety(rules))
@@ -34,6 +41,11 @@ REACHED: dict[str, Callable[[World], bool]] = {
     "expired-although-enough-finished": lambda w: (
         w.outcome == "expired" and sum(p.finished for p in w.parties) >= 2
     ),
+    "stopped-before-run": lambda w: w.outcome is not None and any(p.cancelled for p in w.parties),
+    "finished-after-stop-was-lost": lambda w: any(
+        p.stop == "lost" and p.finished for p in w.parties
+    ),
+    "finished-after-stop": lambda w: any(p.stop == "read" and p.finished for p in w.parties),
 }
 
 
@@ -50,8 +62,18 @@ def test_the_design_reaches(name: str) -> None:
         (Rules(gives_up="late"), "decided"),
         (Rules(says_unknown=False), "refused-did-nothing"),
         (Rules(ends_once=False), "final"),
+        (Rules(stops=False), "stopped"),
+        (Rules(twins=True, refuses_repeats=False), "reached-is-true"),
     ],
-    ids=["counts-refusals", "gives-up-early", "gives-up-late", "guesses", "late-answers"],
+    ids=[
+        "counts-refusals",
+        "gives-up-early",
+        "gives-up-late",
+        "guesses",
+        "late-answers",
+        "no-stop",
+        "repeats",
+    ],
 )
 def test_without_a_rule_its_property_fails(rules: Rules, invariant: str) -> None:
     model = quorum_model(rules)
@@ -62,3 +84,10 @@ def test_without_a_rule_its_property_fails(rules: Rules, invariant: str) -> None
         terminal=model.terminal,
     )
     assert_violates(check(only), invariant=invariant)
+
+
+def test_a_call_that_names_one_party_twice_sends_nothing() -> None:
+    """The design raises before it sends, so no request is ever read."""
+    graph = explore(quorum_model(Rules(twins=True)))
+    assert len(graph.edges) == 1
+    assert all(world.raised for world in graph.states)

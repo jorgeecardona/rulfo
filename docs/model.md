@@ -13,6 +13,7 @@ This page says what each model of built code proves and what it does not. The mo
 | [work](#work) | Today | none: `tests/test_work.py` compares the code with the rules |
 | [chunks](#chunks) | Today, for request bodies | `tests/test_chunks_conformance.py`, on the C core |
 | [stream body](#stream-body) | Today | none: each rule has a test on the C core, `PeerState` and `Peer` |
+| [quorum](#quorum) | Today | `tests/test_quorum_conformance.py`, on the decision of `request_quorum` |
 
 ## request
 
@@ -593,3 +594,72 @@ No test replays this model on the code. The tests check each rule on the C core
 sender back, a handler that ends early ends the body, a cut and a stop fail it, and a body
 that does not fit is refused as `busy`. The C example `examples/stream_poll.c` runs against a
 Python `Peer`.
+
+## quorum
+
+The model is `models/quorum.py`: one task to several parties, done when enough of them completed
+it.
+
+It is built in `rulfo.request_quorum`. The guide is [Quorum](quorum.md).
+
+### Run it
+
+```bash
+uv run python models/quorum.py
+```
+
+```bash
+uv run pytest -q tests/test_quorum_model.py
+```
+
+### Rules
+
+- Q1. Each party gets its own request. All have one deadline.
+- Q2. The call ends `reached` when the number needed answered `completed`.
+- Q3. The call ends `unreachable` as soon as more parties answered `busy` or `unroutable` than
+  can be spared (the parties less the number needed). A refusing party is not asked again.
+- Q4. At the deadline, with neither, the call ends `expired`.
+- Q5. The outcome does not change. A later answer is dropped.
+- Q6. With the outcome the call says of each party `completed`, `refused` or `unknown`. A party
+  without an answer is `unknown`: it may have done the task.
+- Q7. With the outcome the call sends a STOP to each party without an answer. A party that reads
+  the STOP before it runs the task never runs it. A party already running may finish, and its
+  answer is dropped (Q5).
+- Q8. A list that names one party twice is refused before anything is sent.
+
+A reconnect needs no rule of its own: a request stays open across it, and the party drops a repeated
+request (see the [request model](model.md#request)).
+
+### What it checks
+
+The model has 3 or 4 parties. Each runs the task or refuses it, and an answer can be lost.
+
+| Property | Statement | Fails without |
+|---|---|---|
+| Reached is true | After `reached` the number needed of different parties completed the task. | Q2, Q8 |
+| Unreachable is true | After `unreachable` the number needed can never complete it. | Q3 |
+| Refused did nothing | A party reported as `refused` did nothing of the task. | Q6 |
+| Decided | When every party answered, the call has its outcome. | Q3 |
+| Final | What the program got never changes. | Q5 |
+| Stopped | After the outcome and the STOPs, no party waits to run, unless its STOP was lost. | Q7 |
+| Ends | The call ends, because the deadline passes. | |
+
+The tests also show states that a program must expect:
+
+- `unreachable` can follow work: one party did the task and enough others refused.
+- `expired` can happen although enough parties completed it: their answers did not arrive.
+- A party can finish the task after the outcome, because its STOP was lost or came too late.
+
+### What it does not prove
+
+- Two `Peer` objects that reach one process. The call cannot see that they are one party.
+- What the program does with the replies of the parties. A party that completed with an error
+  reply counts as completed.
+- A STOP that arrives, and a request across a reconnect: the [request model](#request) checks them.
+
+### The code
+
+`tests/test_quorum_conformance.py` replays the model: in every state that the model reaches, the
+code gives the same outcome and the same word for each party. `tests/test_quorum.py` runs
+`request_quorum` over real `Peer` objects: each outcome, the STOP that a handler reads, a
+repeated party, a cancelled call and a reconnect.

@@ -84,6 +84,7 @@ plugins:
           - python.md
           - latest.md
           - large-bodies.md
+          - quorum.md
           - server.md
           - transports.md
           - errors.md
@@ -104,6 +105,7 @@ nav:
     - Peer: python.md
     - Latest value: latest.md
     - Large bodies: large-bodies.md
+    - Quorum: quorum.md
     - Server: server.md
     - Transports: transports.md
     - Errors: errors.md

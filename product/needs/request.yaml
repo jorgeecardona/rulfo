@@ -194,3 +194,20 @@ needs:
       - "test:tests/test_chunks_model.py::test_a_body_above_the_budget_is_refused_and_never_held"
       - "test:tests/test_chunks_conformance.py::test_the_core_replays_the_model"
       - "test:tests/test_examples.py::test_the_large_body_example_prints_what_the_page_shows"
+
+  - id: RF-20
+    text: >
+      When the developer asks several parties, such as the clients of a training round, they can
+      go on as soon as enough of them answered, and learn when that can no longer happen.
+    sources:
+      - {kind: assumption, date: 2026-11-29, locator: "docs/quorum.md"}
+    proofs:
+      - "test:tests/test_quorum.py::test_reached_when_enough_completed_and_the_other_gets_a_stop"
+      - "test:tests/test_quorum.py::test_unreachable_when_too_many_refused_and_the_other_gets_a_stop"
+      - "test:tests/test_quorum.py::test_unreachable_can_follow_work"
+      - "test:tests/test_quorum.py::test_expired_at_the_deadline_and_every_party_is_unknown"
+      - "test:tests/test_quorum.py::test_one_party_twice_is_refused_before_anything_is_sent"
+      - "test:tests/test_quorum.py::test_cancelling_the_call_stops_every_party"
+      - "test:tests/test_quorum_conformance.py::test_the_code_decides_as_the_model_does"
+      - "test:tests/test_quorum_model.py::test_without_a_rule_its_property_fails"
+      - "test:tests/test_examples.py::test_the_quorum_example_prints_what_the_page_shows"

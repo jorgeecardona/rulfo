@@ -2,13 +2,6 @@ who: developer whose processes, machines or GPUs pass messages to each other
 
 needs:
 
-  - id: RF-20
-    text: >
-      When the developer asks several parties, such as the clients of a training round, they can
-      go on as soon as enough of them answered, and learn when that can no longer happen.
-    sources:
-      - {kind: assumption, date: 2026-11-29, locator: "docs/designs.md#quorum"}
-
   - id: RF-21
     text: >
       When one connection carries many messages, the developer can have a lost packet or a large

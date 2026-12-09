@@ -57,8 +57,7 @@ Today:
 - Send each client a request with a deadline.
 - A body above 16 MiB (`Config.max_length`) goes as a [`Body`](large-bodies.md): in chunks that
   go on after a reconnect, in either direction, as a request.
-
-Designed: [one task to several clients](designs.md#quorum), done when enough completed it.
+- One task to several clients, done when enough completed it: [Quorum](quorum.md).
 
 Idea:
 

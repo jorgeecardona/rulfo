@@ -175,6 +175,9 @@ schema, or a language other than Python. rulfo has none of them.
   reconnect. A body whose length is not known, such as live audio, is read piece by piece while it
   is written (`Peer.open`, `Request.pieces`), also from a C program. See
   [Large bodies](https://cardona-oss.gitlab.io/rulfo/large-bodies/).
+- Quorum: `rulfo.request_quorum` sends one task to several parties and returns when enough of them
+  completed it, when that can no longer happen, or at the deadline. See
+  [Quorum](https://cardona-oss.gitlab.io/rulfo/quorum/).
 - Any ordered byte stream: TCP and unix sockets with `rulfo.StreamTransport`, and a memory
   transport for tests. Two WebSocket adapters to copy are in
   [Transports](https://cardona-oss.gitlab.io/rulfo/transports/).
@@ -210,6 +213,7 @@ schema, or a language other than Python. rulfo has none of them.
 - Guide: [Peer](https://cardona-oss.gitlab.io/rulfo/python/),
   [Latest value](https://cardona-oss.gitlab.io/rulfo/latest/),
   [Large bodies](https://cardona-oss.gitlab.io/rulfo/large-bodies/),
+  [Quorum](https://cardona-oss.gitlab.io/rulfo/quorum/),
   [Server](https://cardona-oss.gitlab.io/rulfo/server/),
   [Transports](https://cardona-oss.gitlab.io/rulfo/transports/),
   [Errors](https://cardona-oss.gitlab.io/rulfo/errors/),

@@ -5,7 +5,6 @@ before its code. The models of built code are in [Model](model.md).
 
 | Design | What it would state | State |
 |---|---|---|
-| [Quorum](#quorum) | The call says when enough parties completed, when that cannot happen, and what it knows of each. | Designed. |
 | [Stored queue](#stored-queue) | A stored message runs at least once. | Designed. |
 | [Publish](#publish) | A slow subscriber loses the oldest events and counts them. | Designed. |
 | [Several streams in one connection](#streams) | The rules of a request hold when frames of two streams arrive in any order. | Designed. |
@@ -57,62 +56,6 @@ that loses every message nothing arrives.
 - Where the number of a start comes from. It must be higher after each restart: a number stored
   on disk, or a clock that never goes back.
 - A new connection, more than one key or watcher, and a value above one datagram.
-
-## quorum
-
-!!! warning "Not built"
-    There is no code for you to call.
-
-The model is `models/quorum.py`: one task to several parties, done when enough of them completed
-it.
-
-### Run it
-
-```bash
-uv run python models/quorum.py
-```
-
-```bash
-uv run pytest -q tests/test_quorum_model.py
-```
-
-### Rules
-
-- Q1. Each party gets its own request. All have one deadline.
-- Q2. The call ends `reached` when the number needed answered `completed`.
-- Q3. The call ends `unreachable` as soon as more parties answered `busy` or `unroutable` than
-  can be spared (the parties less the number needed). A refusing party is not asked again.
-- Q4. At the deadline, with neither, the call ends `expired`.
-- Q5. The outcome does not change. A later answer is dropped.
-- Q6. With the outcome the call says of each party `completed`, `refused` or `unknown`. A party
-  without an answer is `unknown`: it may have done the task.
-
-A program that no longer needs a party sends it a STOP, which the [request model](model.md#request)
-checks.
-
-### What it checks
-
-The model has 3 or 4 parties. Each runs the task or refuses it, and an answer can be lost.
-
-| Property | Statement | Fails without |
-|---|---|---|
-| Reached is true | After `reached` the number needed completed the task. | Q2 |
-| Unreachable is true | After `unreachable` the number needed can never complete it. | Q3 |
-| Refused did nothing | A party reported as `refused` did nothing of the task. | Q6 |
-| Decided | When every party answered, the call has its outcome. | Q3 |
-| Final | What the program got never changes. | Q5 |
-| Ends | The call ends, because the deadline passes. | |
-
-The tests also show two states that a program must expect. `unreachable` can follow work: one party
-did the task and enough others refused. `expired` can happen although enough parties completed it:
-their answers did not arrive.
-
-### What it does not prove
-
-- The STOP, a copy sent again after a reconnect, and two parties under one name, which a call
-  must refuse.
-- What the program does with the replies of the parties.
-- Any code.
 
 ## stored queue
 
