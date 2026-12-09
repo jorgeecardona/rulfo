@@ -29,6 +29,8 @@ Every public name of `rulfo`, from the docstrings. Start with `Peer` for one rem
 
 ::: rulfo.Config
 
+::: rulfo.Call
+
 ::: rulfo.Body
 
 ## Transports
@@ -61,6 +63,14 @@ Every public name of `rulfo`, from the docstrings. Start with `Peer` for one rem
 
 ::: rulfo.BodyChanged
 
+::: rulfo.BodyFailed
+
+::: rulfo.BodyCut
+
+::: rulfo.BodyEnded
+
+::: rulfo.BodyOverflow
+
 ::: rulfo.Busy
 
 ## Without asyncio
@@ -84,6 +94,10 @@ For [`latest`](latest.md), a watcher calls `watch`, and a holder passes a `Store
 ::: rulfo.Ended
 
 ::: rulfo.Failed
+
+::: rulfo.PieceReceived
+
+::: rulfo.BodyAcked
 
 ::: rulfo.RequestReceived
 

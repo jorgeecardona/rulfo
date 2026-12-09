@@ -76,14 +76,16 @@ Not planned: moving caches between GPUs.
 
 ## Live audio, such as dictation
 
-Today: send recorded audio in one request, as bytes or as a [`Body`](large-bodies.md), and read
-the text as replies.
+Today:
 
-Designed: a [body that is still being produced](designs.md#stream-body), sent piece by piece, with
-replies while it is sent.
+- Send recorded audio in one request, as bytes or as a [`Body`](large-bodies.md).
+- Send audio while it is recorded, as a
+  [body of unknown length](large-bodies.md#a-body-of-unknown-length). The handler reads each piece
+  as it arrives, and text goes back while you write. A cut fails the body: it is not sent again.
+- A C program does the same with [`poll()`](large-bodies.md#from-c), without Python.
 
-Idea: use from C and C++ programs without Python. The C core and its header
-`core/include/rulfo.h` exist, but they are not packaged or supported on their own.
+Idea: a C and C++ library that you install. The C core and its header `core/include/rulfo.h`
+exist, but they are not packaged or supported on their own.
 
 ## Live calls, video and music
 

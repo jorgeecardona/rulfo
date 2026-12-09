@@ -52,6 +52,13 @@ extern "C" {
 #define RF_WINDOW (1024u * 1024u)
 /* RF_EV_BODY_DATA: these are the last bytes of the body. */
 #define RF_BODY_LAST 0x01u
+/* Streams: a body whose length is not known when it starts, such as live audio. The offer has
+ * RF_TOTAL_UNKNOWN as its total. A peer announces RF_CAP_STREAMS whenever it announces
+ * RF_CAP_CHUNKS. See "Bodies of unknown length" below. */
+#define RF_CAP_STREAMS 0x0040u
+#define RF_TOTAL_UNKNOWN UINT64_MAX
+#define RF_DATA_LAST 0x02u /* DATA: the end of a body of unknown length. The frame may be empty */
+#define RF_ACK_DONE 0x02u  /* ACK: the whole body of unknown length was taken */
 
 typedef enum {
     RF_OK = 0,
@@ -524,6 +531,38 @@ rf_status rf_body_next(rf_peer *peer, rf_id id, size_t cap, uint64_t now, uint64
  * RF_OK. RF_ERR_UNKNOWN_ID: no body of `id` is held: it was acknowledged in full, or is over.
  * RF_ERR_STATE: `upto` is below an earlier call, or above the bytes given. */
 rf_status rf_body_taken(rf_peer *peer, rf_id id, uint64_t upto);
+
+/* ---- Bodies of unknown length ----------------------------------------------------------------
+ *
+ * A body that is still being produced, such as live audio, goes in the same DATA frames as a body
+ * in chunks, with no resume: a connection that ends fails the body. The handler of the replier
+ * starts at the offer and reads the pieces as they arrive. Both sides need max_bodies above 0.
+ *
+ * The requester:
+ *   1. rf_request_chunked with total RF_TOTAL_UNKNOWN. The request is never sent again: repeat
+ *      must be 0, and no RF_EV_RESEND comes for it. The tag is not used.
+ *   2. At RF_EV_BODY_ACK, drop the bytes below `number`, then call rf_body_next, with `cap` the
+ *      bytes that you hold and have not sent, until it returns RF_BODY_WAIT. Send each header and
+ *      the bytes it names. When you hold nothing, send nothing: new bytes need a new call.
+ *   3. When the body ends, call rf_body_end once every byte is sent. Send the header it writes.
+ *   4. RF_EV_BODY_ACK with RF_ACK_DONE in `flags`: the replier took the whole body. The outcome
+ *      comes with RF_EV_OUTCOME as for any request. A replier that ends the request early gives
+ *      the outcome before RF_ACK_DONE, and later DATA is dropped.
+ *   5. To give up, call rf_stop or rf_abandon. A connection that ends fails the body: call
+ *      rf_abandon with the stop.
+ *
+ * The replier: RF_EV_BODY_START has `total` RF_TOTAL_UNKNOWN: run the handler now, and answer as
+ * for RF_EV_REQUEST (rf_reply, rf_end or rf_refuse). RF_EV_BODY_DATA gives the pieces, the last
+ * one with RF_BODY_LAST, possibly empty. Call rf_body_taken when the handler took them: the ACK
+ * waits for it, so a handler that reads slowly makes the sender wait. rf_end and rf_refuse free
+ * the body: the bytes that come later are dropped. */
+
+/* The end of the body of the open request `id`, a body of unknown length. Writes a DATA header
+ * with RF_DATA_LAST and no bytes: the caller sends it. The caller has sent every byte first.
+ * RF_BODY_WAIT: no ACK came on this connection yet. RF_ERR_STATE: the request has no body of
+ * unknown length, or its end was written. RF_ERR_NOT_READY, RF_ERR_UNKNOWN_ID, RF_ERR_EXPIRED,
+ * RF_WOULD_BLOCK. */
+rf_status rf_body_end(rf_peer *peer, rf_id id, uint64_t now, uint8_t header[RF_HEADER_SIZE]);
 
 /* ---- latest: the watcher side -------------------------------------------------------------
  *

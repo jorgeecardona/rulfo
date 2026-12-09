@@ -2,7 +2,8 @@
 
 This page defines the bytes two rulfo peers exchange. Version 1. It covers the `request`
 operation and the PING of the link check (see [Operations](operations.md)). The frames of
-[`latest`](#latest) and of [large bodies in chunks](#chunks) have sections of their own.
+[`latest`](#latest), of [large bodies in chunks](#chunks) and of
+[bodies of unknown length](#bodies-of-unknown-length) have sections of their own.
 
 ## Transport
 
@@ -32,7 +33,8 @@ Each side sends 8 bytes once, before any frame.
 | 3 | this peer accepts STOP ([stopping a request](operations.md#stopping-a-request)) |
 | 4 | this peer takes and sends request bodies in [chunks](#chunks). It says nothing about replies |
 | 5 | reserved: reply bodies in chunks. Bit 4 never covers them, because a peer that has bit 4 closes the connection on a chunked reply |
-| 6 to 15 | not assigned |
+| 6 | this peer takes [bodies of unknown length](#bodies-of-unknown-length). A peer announces it whenever it announces bit 4 |
+| 7 to 15 | not assigned |
 
 A peer that reads a wrong magic, a version it does not implement or a non-zero reserved byte
 closes the connection.
@@ -221,6 +223,40 @@ Protocol errors, added:
 
 Dropped, not errors: DATA for a body that is not held, is over, or was offered again on another
 connection. ACK for an id with no open request in chunks.
+
+## Bodies of unknown length
+
+A body that is still being produced, such as live audio, goes in the DATA and ACK frames of
+[chunks](#chunks), with no resume. Both prefaces need bits 4 and 6.
+
+| Addition | Meaning |
+|---|---|
+| Offer total `0xFFFFFFFFFFFFFFFF` | the length is not known. The tag is not used |
+| DATA, flag bit 1 | the end of the body. The frame may have no bytes, and then only with this flag |
+| ACK, flag bit 1 | done: the receiver took the whole body. Its number is the length of the body |
+
+The handler of the replier starts at the offer, and answers as for any request. A REPLY, an END
+and a STOP work as for a request with a body in its frame. An END ends the request and the body:
+DATA that comes later is dropped.
+
+How a body goes:
+
+1. The requester sends the REQUEST with the offer, never marked as sent again.
+2. The replier answers with an ACK of 0 bytes.
+3. The requester sends DATA from byte 0, at most 1 MiB beyond the last ACK.
+4. The replier sends an ACK as its program takes the bytes, not when they arrive.
+5. The requester sends a DATA with the end flag, after the last byte.
+6. The replier sends an ACK with the done flag, after its program took every byte.
+
+A cut fails the body: nothing is sent again, and the requester sends a STOP on a later connection.
+
+Protocol errors, added:
+
+- an offer with the unknown length to a peer without bit 6, or marked as sent again
+- DATA with the end flag for a body of known length, or DATA after the end
+- an empty DATA without the end flag
+- ACK with the done flag for a body of known length, before the end was sent, or with a number
+  other than the length of the body
 
 ## Open questions
 

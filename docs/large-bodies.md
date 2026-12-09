@@ -4,8 +4,10 @@ Use a `Body` when a request body is too large for one frame (`Config.max_length`
 it must not hold up other messages. A `Body` goes in chunks of at most 256 KiB. Other frames go
 between the chunks, and after a reconnect the transfer goes on where it stopped.
 
-The rules are in the [chunks model](model.md#chunks). Replies are not sent in chunks: see
-[What is not covered](#what-is-not-covered).
+The rules are in the [chunks model](model.md#chunks) and the
+[stream body model](model.md#stream-body). Replies are not sent in chunks: see
+[What is not covered](#what-is-not-covered). For a body whose length is not known, such as live
+audio, see [A body of unknown length](#a-body-of-unknown-length).
 
 ## Turn it on
 
@@ -77,11 +79,92 @@ modification time is checked before each chunk.
 | `CallError`, "max_bodies" | This side has `max_bodies` 0. | Set it. |
 | `BodyChanged` | The file changed or cannot be read. | Make a new `Body`. |
 
+## A body of unknown length
+
+Use `Peer.open` for a body that is still being produced, such as live audio. The handler starts
+at the first piece and reads the pieces as they arrive. Text goes back while you write.
+
+```python
+--8<-- "examples/stream_body.py"
+```
+
+The streamed example prints:
+
+```text
+heard 1 s
+heard 2 s
+heard 3 s
+done after 96000 bytes
+```
+
+Both sides set `Config.max_bodies` above 0. The deadline covers the whole body: choose `timeout`
+for the longest recording, and raise `Config.max_deadline` on both sides above an hour.
+
+On the sender:
+
+| Call | What it does |
+|---|---|
+| `await call.write(piece)` | Adds bytes. It waits while this side holds more than `Config.stream_buffer`. |
+| `call.write_nowait(piece)` | Adds bytes, or fails the body with `BodyOverflow`. It never waits. |
+| `await call.end()` | Ends the body. The end goes after the bytes written. |
+| `call.replies` | The replies of the handler, as they arrive. |
+| `await call.result()` | The outcome. Wait for it inside the block. |
+
+A microphone cannot wait: use `write_nowait`. A body with a gap is worse than a failed body.
+
+On the handler, `async for piece in request.pieces()` gives each piece. A piece is acknowledged
+when the loop takes it, so a handler that reads slowly makes the sender wait. The sender holds at
+most 1 MiB in flight, and `stream_buffer` more.
+
+### A cut, and a retry
+
+A stream is never sent again and never resumes. When the connection ends:
+
+| Side | What happens |
+|---|---|
+| Sender | `write`, `end` and `result` raise `BodyCut`. `started` is true when the handler ran, and `None` when it may or may not have run. |
+| Handler | The loop of `pieces()` raises `BodyFailed`. The handler can keep what it read. Its replies are dropped. |
+
+Leaving the block without the outcome gives up: the other side is told to stop, and its handler is
+cancelled. A handler that ends the request early makes `write` raise `BodyEnded`, with the
+outcome in `result`.
+
+Retry a stream only when it is safe. `busy` and `unroutable` mean the handler did not run, and
+`BodyCut` with `started` true means it did. When `started` is `None`, put a session id in the
+first piece, so that the handler can drop a second copy.
+
+### From C
+
+The C core does the same without Python. `examples/stream_poll.c` sends a body over a unix
+socket with `poll()`, holds only the bytes that the other side did not take, and reads text while
+it sends. Build and run it as its first lines say.
+
+```c
+--8<-- "examples/stream_poll.c"
+```
+
+The C program prints:
+
+```text
+reply: 16000 bytes
+reply: 32000 bytes
+reply: 48000 bytes
+reply: 64000 bytes
+reply: total 64000
+outcome: completed
+```
+
+The calls, in order: `rf_request_chunked` with `RF_TOTAL_UNKNOWN`, then at each `RF_EV_BODY_ACK`
+drop the bytes below `number` and call `rf_body_next` until `RF_BODY_WAIT`, then `rf_body_end`.
+The header of `core/include/rulfo.h` has the rules.
+
 ## What is not covered
 
 - Replies in chunks. A reply is one frame, up to `Config.max_length`. Send a large body to the
   other side as a request. The wire format keeps capability bit 5 for replies.
-- A body of unknown length, such as live audio. A `Body` has its size when it is made.
-- `Peer.request_copy` and `Server.request_copy`. Two processes cannot share one `Body`: they
-  would use two tags and drop each other's chunks. They raise `TypeError`.
+- A stream that goes on after a cut. A cut fails it.
+- A deadline for the time between pieces. The deadline is one for the whole request.
+- `Peer.request_copy` and `Server.request_copy` with a `Body` or a stream. Two processes cannot
+  share one body. `Body` raises `TypeError`.
+- `Server.open`. Use `Peer.open`.
 - A body that the receiver spills to disk. The handler gets bytes in memory.

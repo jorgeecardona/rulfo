@@ -5,7 +5,6 @@ before its code. The models of built code are in [Model](model.md).
 
 | Design | What it would state | State |
 |---|---|---|
-| [A streamed body](#stream-body) | A body is whole only at its end. The sender keeps a limited window, and a cut fails the body. | Designed. |
 | [Quorum](#quorum) | The call says when enough parties completed, when that cannot happen, and what it knows of each. | Designed. |
 | [Stored queue](#stored-queue) | A stored message runs at least once. | Designed. |
 | [Publish](#publish) | A slow subscriber loses the oldest events and counts them. | Designed. |
@@ -114,68 +113,6 @@ their answers did not arrive.
   must refuse.
 - What the program does with the replies of the parties.
 - Any code.
-
-## stream body
-
-!!! warning "Not built"
-    There is no code for you to call.
-
-The model is `models/stream_body.py`: a body that is still being produced, such as live audio,
-sent piece by piece, with text coming back while it is sent.
-
-It has one connection and no resume. Its first use is a recording on one machine: the microphone
-cannot wait, and a lost connection means that one of the two programs ended.
-
-### Run it
-
-```bash
-uv run python models/stream_body.py
-```
-
-```bash
-uv run pytest -q tests/test_stream_body_model.py
-```
-
-### Rules
-
-- S1. The length is not known. The end of the body is a frame of its own.
-- S2. The receiver gives each piece to its program as it arrives. The body is whole only when the
-  end arrived.
-- S3. The receiver answers each piece with the number of pieces it took, and the end with "done".
-- S4. The sender keeps only the pieces that were not taken, at most a window of them. A program
-  that produces into a full window fails the body.
-- S5. A cut, an overflow and a stop fail the body. A sender that gives up says so when it can.
-- S6. The sender takes the body for delivered only on "done".
-- S7. The receiver takes pieces also while the sender did not read its text.
-- S8. Each side has a deadline.
-- S9. The receiver's program starts at the first piece, and can end the request before the body
-  ends. The receiver then takes no more pieces, and tells the sender, which stops and never takes
-  the body for delivered.
-- S10. A stream never resumes. After a cut the body is failed, also when the connection comes
-  back.
-
-### What it checks
-
-The model has a body of 1 to 4 pieces, one cut, a connection that comes back, one early end by the
-receiver's program, one stop and the deadline of each side.
-
-| Property | Statement | Fails without |
-|---|---|---|
-| Bounded | The sender keeps at most a window of pieces. | S4 |
-| Whole is whole | A body taken for whole has every piece of an ended body. | S2, S10 |
-| Done is true | A body that the sender takes for delivered is whole. | S6 |
-| Arrives | The whole body arrives when the window holds it, also if the text is never read. | S7 |
-| Receiver ends | The receiver's body ends, whole or failed. | S8 |
-| Ended takes none | After the program ended the request, no piece is taken. | S9 |
-
-The tests also show that the receiver can have the whole body while the sender takes it for
-failed: the answer did not arrive in time.
-
-### What it does not prove
-
-- How fast the pieces are produced and taken: so how large the window must be.
-- How much memory the text takes when nobody reads it.
-- Two bodies on one connection, bytes and any code.
 
 ## stored queue
 

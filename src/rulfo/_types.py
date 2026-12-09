@@ -45,6 +45,9 @@ class Config:
             Room for the whole body is taken when the offer arrives, and given back when the
             handler ends. An offer that does not fit is refused as busy.
         chunk: The most bytes of one chunk this side sends, 1 to 262144.
+        stream_buffer: The most bytes of a streamed body that this side holds: the bytes that are
+            not sent yet and the bytes that the other side did not take yet. ``Call.write``
+            waits above it, and ``write_nowait`` fails the body.
     """
 
     max_length: int = 16 * _MIB
@@ -68,6 +71,7 @@ class Config:
     max_body: int = 64 * _MIB
     body_bytes: int = 256 * _MIB
     chunk: int = 256 * 1024
+    stream_buffer: int = 2 * _MIB
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,6 +200,37 @@ class Silent(ProtocolError):  # noqa: N818
     """
 
 
+class BodyFailed(RulfoError):  # noqa: N818
+    """The streamed body that a handler reads failed: the connection ended, or the body is over.
+
+    The handler can still keep what it read. Its replies are dropped.
+    """
+
+
+class BodyCut(RulfoError):  # noqa: N818
+    """The connection ended while a streamed body was sent. The body is failed for good.
+
+    ``started`` says whether the handler ran: True after the first ACK or reply, None when the
+    connection ended before any of them, so the request may or may not have run.
+    """
+
+    def __init__(self, started: bool | None) -> None:  # noqa: FBT001
+        super().__init__("the connection ended while the body was sent")
+        self.started = started
+
+
+class BodyEnded(RulfoError):  # noqa: N818
+    """The handler ended the request before the streamed body ended. ``result`` has the outcome."""
+
+    def __init__(self, result: Result) -> None:
+        super().__init__("the other side ended the request before the body")
+        self.result = result
+
+
+class BodyOverflow(RulfoError):  # noqa: N818
+    """``Call.write_nowait`` found no room: the streamed body is failed."""
+
+
 class StreamStalled(RulfoError):  # noqa: N818
     """The program did not keep up with a full ``Peer.stream``. The request was dropped."""
 
@@ -269,6 +304,24 @@ class RequestReceived:
     body: bytes
     deadline: int
     repeat: bool
+    stream: bool = False
+    """The body is not here: it is a streamed body, read piece by piece."""
+
+
+@dataclass(frozen=True, slots=True)
+class PieceReceived:
+    """A piece of the streamed body of the received request ``id`` arrived, or the body ended."""
+
+    id: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class BodyAcked:
+    """The other side took bytes of the streamed body of the request ``id``: there is room."""
+
+    id: bytes
+    done: bool
+    """The other side took the whole body."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,6 +378,8 @@ Event = (
     | ReplyReceived
     | Ended
     | Failed
+    | PieceReceived
+    | BodyAcked
     | RequestReceived
     | StopReceived
     | ValueReceived

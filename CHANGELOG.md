@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.44] - 2026-12-09
+
+### Added
+
+- Streamed bodies: `Peer.open` sends a request whose body is written while it is sent, such as
+  live audio. The handler reads each piece as it arrives with `Request.pieces`, and replies while
+  it reads. The sender holds only the bytes that the handler did not take. A cut fails the body
+  (`BodyCut`, `BodyFailed`) and it is never sent again. The C core has the same, with
+  `rf_body_end` and `RF_TOTAL_UNKNOWN`, and `examples/stream_poll.c` sends one with `poll()`. The
+  wire format has capability bit 6.
+- `PeerState.request_stream`, `stream_write`, `stream_end`, `take_piece` and `take_cut`, the
+  events `PieceReceived` and `BodyAcked`, and `Config.stream_buffer`.
+
 ## [0.1.43] - 2026-12-09
 
 ### Added

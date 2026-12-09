@@ -31,6 +31,8 @@ typedef struct {
     uint64_t next;        /* the offset of the next DATA */
     uint64_t acked;       /* the number of the newest ACK */
     uint64_t answered_on; /* the connection whose first ACK was read: `next` is for it */
+    bool stream;          /* its body has no known length: it is never sent again */
+    bool last_sent;       /* the end of that body was written */
 } request;
 
 /* A request this side took as the replier and still remembers. */
@@ -60,7 +62,9 @@ typedef struct {
     uint64_t answered_on; /* the connection that an ACK was written for */
     uint64_t deadline;    /* of the id */
     bool used;
-    bool owes; /* an ACK is due on `on` */
+    bool owes;   /* an ACK is due on `on` */
+    bool stream; /* a body of unknown length: its handler runs from the offer */
+    bool last;   /* ... and its last DATA came: `total` is then its length */
 } body;
 
 /* The ids kept as the replier, of one peer or of several. A slot is free, or in `table`. */
@@ -326,7 +330,7 @@ void rf_connected(rf_peer *peer, uint64_t now) {
         caps |= RF_CAP_VALUES;
     }
     if (peer->ids->body_capacity > 0) {
-        caps |= RF_CAP_CHUNKS;
+        caps |= RF_CAP_CHUNKS | RF_CAP_STREAMS;
     }
     rf_preface_encode(caps, peer->out);
     peer->out_len = RF_PREFACE_SIZE;
@@ -361,7 +365,10 @@ static void queue_acks(rf_peer *peer) {
         if (b->answered_on != peer->connection && b->taken != b->have) {
             continue;
         }
-        rf_header frame = {.kind = RF_ACK, .id = b->id, .argument = b->taken};
+        /* The whole body of unknown length was taken: the ACK says so. */
+        bool done = b->stream && b->last && b->taken == b->have;
+        rf_header frame = {
+            .kind = RF_ACK, .flags = done ? RF_ACK_DONE : 0, .id = b->id, .argument = b->taken};
         if (!queue(peer, &frame)) {
             return;
         }
@@ -452,6 +459,11 @@ static bool takes_chunks(const rf_peer *peer) {
     return peer->ids->body_capacity > 0 && (peer->capabilities & RF_CAP_CHUNKS) != 0;
 }
 
+/* Whether bodies of unknown length can go both ways on this connection. */
+static bool takes_streams(const rf_peer *peer) {
+    return takes_chunks(peer) && (peer->capabilities & RF_CAP_STREAMS) != 0;
+}
+
 /* rf_request and rf_request_chunked: `total` is 0 for a body that goes with the request. */
 static rf_status send_request(rf_peer *peer, rf_id id, rf_bytes key, size_t body_len,
                               uint64_t total, uint64_t tag, uint64_t deadline, int repeat,
@@ -472,6 +484,11 @@ static rf_status send_request(rf_peer *peer, rf_id id, rf_bytes key, size_t body
         return RF_ERR_STATE;
     }
     if (total != 0 && !takes_chunks(peer)) {
+        return RF_ERR_STATE;
+    }
+    /* A body of unknown length is never sent again: nothing is kept of it for a second copy. */
+    bool stream = total == RF_TOTAL_UNKNOWN;
+    if (stream && (repeat != 0 || !takes_streams(peer))) {
         return RF_ERR_STATE;
     }
     if (repeat != 0 && !drops_repeats(peer)) {
@@ -499,8 +516,12 @@ static rf_status send_request(rf_peer *peer, rf_id id, rf_bytes key, size_t body
         return status;
     }
     if (open == NULL) {
-        *slot = (request){
-            .id = id, .deadline = deadline, .used = true, .total = total, .tag = tag};
+        *slot = (request){.id = id,
+                          .deadline = deadline,
+                          .used = true,
+                          .total = total,
+                          .tag = tag,
+                          .stream = stream};
     }
     slot->sent_on = peer->connection;
     slot->marked = repeat != 0;
@@ -545,15 +566,17 @@ rf_status rf_body_next(rf_peer *peer, rf_id id, size_t cap, uint64_t now, uint64
     if (cap == 0) {
         return RF_ERR_SPACE;
     }
-    if (r->answered_on != peer->connection || r->next >= r->total ||
-        r->next - r->acked >= RF_WINDOW) {
+    if (r->answered_on != peer->connection || r->last_sent ||
+        (!r->stream && r->next >= r->total) || r->next - r->acked >= RF_WINDOW) {
         return RF_BODY_WAIT;
     }
     if (peer->out_len > 0) {
         return RF_WOULD_BLOCK;
     }
     uint64_t most = RF_WINDOW - (r->next - r->acked);
-    most = most < r->total - r->next ? most : r->total - r->next;
+    if (!r->stream) {
+        most = most < r->total - r->next ? most : r->total - r->next;
+    }
     size_t n = cap < RF_CHUNK_MAX ? cap : RF_CHUNK_MAX;
     n = n < peer->config.max_length ? n : peer->config.max_length;
     n = n < most ? n : (size_t)most;
@@ -567,6 +590,34 @@ rf_status rf_body_next(rf_peer *peer, rf_id id, size_t cap, uint64_t now, uint64
     *len = n;
     r->next += n;
     return RF_OK;
+}
+
+rf_status rf_body_end(rf_peer *peer, rf_id id, uint64_t now, uint8_t header[RF_HEADER_SIZE]) {
+    if (peer->link != LINK_READY) {
+        return RF_ERR_NOT_READY;
+    }
+    request *r = find_open(peer, &id);
+    if (r == NULL) {
+        return RF_ERR_UNKNOWN_ID;
+    }
+    if (!r->stream || r->last_sent) {
+        return RF_ERR_STATE;
+    }
+    if (now >= r->deadline) {
+        return RF_ERR_EXPIRED;
+    }
+    if (r->answered_on != peer->connection) {
+        return RF_BODY_WAIT;
+    }
+    if (peer->out_len > 0) {
+        return RF_WOULD_BLOCK;
+    }
+    rf_header frame = {.kind = RF_DATA, .flags = RF_DATA_LAST, .id = id, .argument = r->next};
+    rf_status status = rf_header_encode(&frame, peer->config.max_length, header);
+    if (status == RF_OK) {
+        r->last_sent = true;
+    }
+    return status;
 }
 
 rf_status rf_abandon(rf_peer *peer, rf_id id) {
@@ -837,6 +888,9 @@ static void start_body(rf_event *event, const body *b, uint8_t flags, rf_bytes k
 static rf_status read_offer_again(rf_peer *peer, const rf_header *header, taken *known,
                                   uint64_t total, uint64_t tag, rf_bytes key, rf_event *event) {
     body *b = find_body(peer->ids, &header->id);
+    if (b != NULL && b->stream) {
+        return RF_OK; /* a stream does not start again on another connection */
+    }
     if (known->arriving) {
         if (b == NULL || b->on == peer->connection) {
             return RF_OK; /* a connection carries one copy (rule 12) */
@@ -894,8 +948,15 @@ static rf_status read_offer(rf_peer *peer, const rf_header *header, const uint8_
     if (total == 0) {
         return close_link(peer, RF_ERR_BODY, event);
     }
+    bool stream = total == RF_TOTAL_UNKNOWN;
+    if (stream && (peer->capabilities & RF_CAP_STREAMS) == 0) {
+        return close_link(peer, RF_ERR_BODY, event);
+    }
     uint64_t deadline = local_deadline(peer, header->argument);
     bool marked = (header->flags & RF_REQUEST_REPEAT) != 0;
+    if (stream && marked) {
+        return close_link(peer, RF_ERR_FLAGS, event); /* a stream is never sent again */
+    }
     taken *known = find_taken(peer, &header->id);
     if (now >= deadline || (known != NULL && !marked)) {
         *used = size;
@@ -922,7 +983,7 @@ static rf_status read_offer(rf_peer *peer, const rf_header *header, const uint8_
                   .deadline = deadline,
                   .brought_on = peer->connection,
                   .marked = marked,
-                  .arriving = true};
+                  .arriving = !stream}; /* the handler of a stream runs from the offer */
     keep_id(peer->ids, &made);
     *b = (body){.id = header->id,
                 .total = total,
@@ -930,7 +991,8 @@ static rf_status read_offer(rf_peer *peer, const rf_header *header, const uint8_
                 .on = peer->connection,
                 .deadline = deadline,
                 .used = true,
-                .owes = true};
+                .owes = true,
+                .stream = stream};
     start_body(event, b, header->flags, key);
     *used = size;
     return RF_OK;
@@ -942,6 +1004,10 @@ static rf_status read_data(rf_peer *peer, const rf_header *header, const uint8_t
     /* A body that is over, or that another connection offered since: dropped. */
     if (b == NULL || b->on != peer->connection || now >= b->deadline) {
         return drop(peer, header, len, used);
+    }
+    bool last = (header->flags & RF_DATA_LAST) != 0;
+    if ((last && !b->stream) || b->last) {
+        return close_link(peer, RF_ERR_CHUNK, event); /* no end for a known length; none after it */
     }
     /* Rules C3 and C6: after the first ACK, from the next byte, within the window. */
     if (b->answered_on != peer->connection || header->argument != b->have ||
@@ -959,7 +1025,13 @@ static rf_status read_data(rf_peer *peer, const rf_header *header, const uint8_t
     event->number = header->argument;
     event->total = b->total;
     event->body = (rf_bytes){.ptr = in + RF_HEADER_SIZE, .len = header->body_len};
-    if (b->have == b->total) {
+    if (last) {
+        b->last = true;
+        b->total = b->have;
+        b->owes = true; /* the ACK that says "done" is due once the caller took every byte */
+        event->total = b->total;
+        event->flags = RF_BODY_LAST;
+    } else if (b->have == b->total) {
         event->flags = RF_BODY_LAST;
         taken *t = find_taken(peer, &header->id);
         if (t != NULL) {
@@ -980,7 +1052,9 @@ static rf_status read_ack(rf_peer *peer, const rf_header *header, uint64_t now, 
     }
     uint64_t number = header->argument;
     bool first = r->answered_on != peer->connection;
-    if (number > r->total || (!first && (number < r->acked || number > r->next))) {
+    bool done = (header->flags & RF_ACK_DONE) != 0;
+    if (number > r->total || (!first && (number < r->acked || number > r->next)) ||
+        (done && !(r->stream && r->last_sent && number == r->next))) {
         *used = 0;
         return close_link(peer, RF_ERR_CHUNK, event);
     }
@@ -992,6 +1066,7 @@ static rf_status read_ack(rf_peer *peer, const rf_header *header, uint64_t now, 
     event->kind = RF_EV_BODY_ACK;
     event->id = r->id;
     event->number = number;
+    event->flags = done ? RF_ACK_DONE : 0;
     event->total = r->total;
     return RF_OK;
 }
@@ -1127,6 +1202,7 @@ rf_status rf_end(rf_peer *peer, rf_id id, uint8_t header[RF_HEADER_SIZE]) {
         return status;
     }
     end_id(peer->ids, t);
+    drop_body(peer->ids, &id); /* a body of unknown length that was still coming */
     return peer->link == LINK_READY ? RF_OK : RF_OFFLINE;
 }
 
@@ -1628,7 +1704,7 @@ static bool to_watch_again(const rf_peer *peer, const watch *w) {
 static bool to_resend(const rf_peer *peer, const request *r) {
     return peer->link == LINK_READY && drops_repeats(peer) && r->used && !r->stopping &&
            r->sent_on != peer->connection && r->asked_on != peer->connection &&
-           (r->total == 0 || takes_chunks(peer));
+           (r->total == 0 || (takes_chunks(peer) && !r->stream));
 }
 
 /* Queues the STOPs that waited for this connection. Without room, a later call goes on. */

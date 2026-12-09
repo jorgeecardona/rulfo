@@ -1,12 +1,17 @@
 """Messaging where a request gets zero, one or many replies and always an end."""
 
 from rulfo._body import Body, BodyChanged
-from rulfo._peer import Handler, Peer, Request, Stream, Watch
+from rulfo._peer import Call, Handler, Peer, Request, Stream, Watch
 from rulfo._server import Server
 from rulfo._state import PeerState
 from rulfo._store import Store
 from rulfo._transport import StreamTransport, Transport
 from rulfo._types import (
+    BodyAcked,
+    BodyCut,
+    BodyEnded,
+    BodyFailed,
+    BodyOverflow,
     Busy,
     CallError,
     Closed,
@@ -18,6 +23,7 @@ from rulfo._types import (
     Outcome,
     Overloaded,
     PeerClosed,
+    PieceReceived,
     ProtocolError,
     Ready,
     RemoteError,
@@ -37,12 +43,18 @@ from rulfo._types import (
     WatchState,
 )
 
-__version__ = "0.1.43"  # the single source of truth; pyproject reads it via [tool.hatch.version]
+__version__ = "0.1.44"  # the single source of truth; pyproject reads it via [tool.hatch.version]
 
 __all__ = [
     "Body",
+    "BodyAcked",
     "BodyChanged",
+    "BodyCut",
+    "BodyEnded",
+    "BodyFailed",
+    "BodyOverflow",
     "Busy",
+    "Call",
     "CallError",
     "Closed",
     "Config",
@@ -56,6 +68,7 @@ __all__ = [
     "Peer",
     "PeerClosed",
     "PeerState",
+    "PieceReceived",
     "ProtocolError",
     "Ready",
     "RemoteError",

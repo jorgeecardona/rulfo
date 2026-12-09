@@ -323,6 +323,7 @@ model before its code.
 | Stop work that nobody waits for | [STOP](#stopping-a-request) of `request`, built | A replier that reads the STOP cancels the handler and sends nothing more. A STOP can be lost: nothing says that it arrived. |
 | Who is connected | [`presence_key`](server.md#who-is-connected) of `Server`, built | A `latest` value with the names that have a connection. |
 | A body larger than one frame, in one request | [`Body`](large-bodies.md), built | The body goes in chunks, goes on after a reconnect and reaches the handler once. The receiver holds at most its budget. Replies are not sent in chunks. |
+| A body that is still being produced, such as live audio | [`Peer.open`](large-bodies.md#a-body-of-unknown-length), built | The handler starts at the first piece and reads each as it arrives. The sender holds only what the handler did not take. A cut fails the body, and it is never sent again. |
 | A task for one of several workers (PUSH/PULL) | [`work`](#work), built | A task runs on at most one worker. It is not queued and not kept after its deadline. |
 
 ## Designed, not built

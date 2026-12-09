@@ -12,6 +12,7 @@ This page says what each model of built code proves and what it does not. The mo
 | [latest](#latest) | Today | `tests/test_latest_conformance.py` |
 | [work](#work) | Today | none: `tests/test_work.py` compares the code with the rules |
 | [chunks](#chunks) | Today, for request bodies | `tests/test_chunks_conformance.py`, on the C core |
+| [stream body](#stream-body) | Today | none: each rule has a test on the C core, `PeerState` and `Peer` |
 
 ## request
 
@@ -520,3 +521,75 @@ says so.
 `tests/test_body.py` and `tests/test_body_peer.py` check the Python layer, which keeps the room
 of rule C10. They do not replay the model: they cut the connection, restart the receiver, stop
 the request, let the deadline pass and send a body that is too large or does not fit.
+
+## stream body
+
+The model is `models/stream_body.py`: a body that is still being produced, such as live audio,
+sent piece by piece, with text coming back while it is sent.
+
+It is built in the C core and in `PeerState` and `Peer` (`Peer.open` and `Request.pieces`). The
+guide is [Large bodies](large-bodies.md#a-body-of-unknown-length).
+
+It has one connection and no resume. Its first use is a recording on one machine: the microphone
+cannot wait, and a lost connection means that one of the two programs ended.
+
+### Run it
+
+```bash
+uv run python models/stream_body.py
+```
+
+```bash
+uv run pytest -q tests/test_stream_body_model.py
+```
+
+### Rules
+
+- S1. The length is not known. The end of the body is a frame of its own.
+- S2. The receiver gives each piece to its program as it arrives. The body is whole only when the
+  end arrived.
+- S3. The receiver answers each piece with the number of pieces it took, and the end with "done".
+- S4. The sender keeps only the pieces that were not taken, at most a window of them. A program
+  that produces into a full window fails the body.
+- S5. A cut, an overflow and a stop fail the body. A sender that gives up says so when it can.
+- S6. The sender takes the body for delivered only on "done".
+- S7. The receiver takes pieces also while the sender did not read its text.
+- S8. Each side has a deadline.
+- S9. The receiver's program starts at the first piece, and can end the request before the body
+  ends. The receiver then takes no more pieces, and tells the sender, which stops and never takes
+  the body for delivered.
+- S10. A stream never resumes. After a cut the body is failed, also when the connection comes
+  back.
+
+### What it checks
+
+The model has a body of 1 to 4 pieces, one cut, a connection that comes back, one early end by the
+receiver's program, one stop and the deadline of each side.
+
+| Property | Statement | Fails without |
+|---|---|---|
+| Bounded | The sender keeps at most a window of pieces. | S4 |
+| Whole is whole | A body taken for whole has every piece of an ended body. | S2, S10 |
+| Done is true | A body that the sender takes for delivered is whole. | S6 |
+| Arrives | The whole body arrives when the window holds it, also if the text is never read. | S7 |
+| Receiver ends | The receiver's body ends, whole or failed. | S8 |
+| Ended takes none | After the program ended the request, no piece is taken. | S9 |
+
+The tests also show that the receiver can have the whole body while the sender takes it for
+failed: the answer did not arrive in time.
+
+### What it does not prove
+
+- How fast the pieces are produced and taken: so how large the window must be.
+- How much memory the text takes when nobody reads it.
+- Two bodies on one connection, and bytes.
+- A deadline for the time between pieces: the deadline is one for the whole request.
+
+### The code
+
+No test replays this model on the code. The tests check each rule on the C core
+(`core/tests/test_streams.c`), on `PeerState` (`tests/test_stream_body.py`) and on `Peer`
+(`tests/test_stream_body_peer.py`): the pieces arrive in order, the pace of the handler holds the
+sender back, a handler that ends early ends the body, a cut and a stop fail it, and a body
+that does not fit is refused as `busy`. The C example `examples/stream_poll.c` runs against a
+Python `Peer`.

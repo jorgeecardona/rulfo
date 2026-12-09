@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import heapq
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -11,6 +12,7 @@ from rulfo._body import Body, BodyChanged
 from rulfo._core import ffi, lib
 from rulfo._store import Store
 from rulfo._types import (
+    BodyAcked,
     CallError,
     Closed,
     Config,
@@ -18,6 +20,7 @@ from rulfo._types import (
     Event,
     Failed,
     Outcome,
+    PieceReceived,
     Ready,
     ReplyReceived,
     RequestReceived,
@@ -35,6 +38,7 @@ _CData = Any  # what cffi returns has no type
 _TICK = 0.001  # seconds: the core counts in milliseconds
 _ID_SIZE = 16
 _NEVER = 2**64 - 1
+_WINDOW = lib.RF_WINDOW  # the most bytes of a body that wait for the handler: room for a stream
 _STATUS: dict[int, str] = dict(ffi.typeof("rf_status").elements)
 _BAD_VALUES = {lib.RF_ERR_KEY, lib.RF_ERR_KEY_LENGTH, lib.RF_ERR_LENGTH}
 _OUTCOMES = {
@@ -45,12 +49,28 @@ _OUTCOMES = {
 }
 
 
+@dataclass(slots=True)
+class _Writer:
+    """The bytes of a body of unknown length that the other side did not take yet."""
+
+    data: bytearray = field(default_factory=bytearray)
+    base: int = 0  # where ``data`` starts in the body
+    sent: int = 0  # bytes given to the core as DATA
+    ended: bool = False  # the program ended the body
+    end_sent: bool = False
+    started: bool = False  # an ACK or a reply arrived: the handler runs
+
+    @property
+    def produced(self) -> int:
+        return self.base + len(self.data)
+
+
 @dataclass(frozen=True, slots=True)
 class _Open:
     """A request of this side without an outcome, kept to send it again."""
 
     key: bytes
-    body: bytes | Body
+    body: bytes | Body | _Writer
     deadline: int
 
 
@@ -89,6 +109,18 @@ class _Held:
 
 
 @dataclass(slots=True)
+class _Incoming:
+    """A streamed body that this side reads: the pieces that the handler did not take yet."""
+
+    owner: PeerState
+    pieces: deque[bytes] = field(default_factory=deque[bytes])
+    have: int = 0  # bytes that arrived
+    taken: int = 0  # bytes that the handler took
+    last: bool = False  # the end arrived
+    failed: bool = False  # the connection ended, or the requester stopped
+
+
+@dataclass(slots=True)
 class _Taken:
     """A request this side took. ``replies`` is None when they cannot be sent again."""
 
@@ -113,6 +145,7 @@ class Ids:
     taken: dict[bytes, _Taken] = field(default_factory=dict[bytes, _Taken])
     # The bodies in chunks that arrive, with the bytes they have.
     held: dict[bytes, _Held] = field(default_factory=dict[bytes, _Held])
+    streams: dict[bytes, _Incoming] = field(default_factory=dict[bytes, _Incoming])
     stored: int = 0  # bytes counted for replies kept to be sent again
     # A heap of (deadline, id) with stored replies.
     free_at: list[tuple[int, bytes]] = field(default_factory=list[tuple[int, bytes]])
@@ -273,6 +306,7 @@ class PeerState:
         self._room = room or Room(self.config.body_bytes)
         self._sendable: dict[bytes, None] = {}  # open requests with a body that may send a chunk
         self._failed: list[tuple[bytes, RulfoError]] = []  # bodies that cannot be read
+        self._cut: list[tuple[bytes, bool | None]] = []  # streamed bodies that a cut failed
         self._offset = ffi.new("uint64_t *")
         self._length = ffi.new("size_t *")
         self._answering = 0  # ids of which this state got the newest copy
@@ -334,9 +368,14 @@ class PeerState:
         return bool(lib.rf_capabilities(self._peer) & lib.RF_CAP_CHUNKS)
 
     @property
+    def takes_streams(self) -> bool:
+        """Whether the other side takes bodies of unknown length: its preface has the streams bit."""
+        return bool(lib.rf_capabilities(self._peer) & lib.RF_CAP_STREAMS)
+
+    @property
     def sends_chunks(self) -> bool:
         """Whether a call of ``send_chunk`` may queue a chunk now."""
-        return bool(self._sendable)
+        return any(self._has_work(request_id) for request_id in self._sendable)
 
     @property
     def held_bytes(self) -> int:
@@ -354,7 +393,7 @@ class PeerState:
 
         Dropping an idle object loses nothing.
         """
-        held = self._open or self._answering or self._watches or self._ids.held
+        held = self._open or self._answering or self._watches or self._ids.held or self._ids.streams
         return not held and not lib.rf_stops_waiting(self._peer)
 
     @property
@@ -383,7 +422,7 @@ class PeerState:
         return sum(
             lib.RF_HEADER_SIZE
             + len(kept.key)
-            + (lib.RF_OFFER_SIZE if isinstance(kept.body, Body) else len(kept.body))
+            + (lib.RF_OFFER_SIZE if isinstance(kept.body, Body | _Writer) else len(kept.body))
             for kept in self._open.values()
         )
 
@@ -406,6 +445,7 @@ class PeerState:
         """
         lib.rf_disconnected(self._peer)
         self._reset()
+        self._cut_streams()
 
     def receive(self, data: bytes, now: int) -> list[Event]:
         """Reads bytes from the other side, cut anywhere, and returns what happened."""
@@ -781,7 +821,7 @@ class PeerState:
         ident = _id(request_id)
         key = ffi.from_buffer("uint8_t[]", kept.key)
         wire_key = ffi.new("rf_bytes *", {"ptr": key, "len": len(kept.key)})
-        if isinstance(kept.body, Body):
+        if isinstance(kept.body, Body | _Writer):
             return self._send_offer(ident, wire_key, kept, kept.body, now, repeat=repeat)
         body = kept.body
         return self._write(
@@ -821,6 +861,7 @@ class PeerState:
         elif kind == lib.RF_EV_CLOSE:
             self._closed(event.status, events)
         elif kind == lib.RF_EV_REPLY:
+            self._started(request_id)
             error = bool(event.flags & lib.RF_REPLY_ERROR)
             events.append(ReplyReceived(request_id, event.number, _bytes(event.body), error))
         elif kind == lib.RF_EV_OUTCOME:
@@ -842,11 +883,12 @@ class PeerState:
                 )
             )
         elif kind == lib.RF_EV_BODY_START:
-            self._body_start(request_id)
+            self._body_start(request_id, events)
         elif kind == lib.RF_EV_BODY_DATA:
             self._body_data(request_id, events)
         elif kind == lib.RF_EV_BODY_ACK:
             self._sendable[request_id] = None
+            self._stream_acked(request_id, events)
         elif kind == lib.RF_EV_BODY_DROPPED:
             self._drop_held(request_id)
         elif kind == lib.RF_EV_REPEAT:
@@ -881,6 +923,10 @@ class PeerState:
         if taken is not None:
             taken.stopped = True
             self._unstore(taken)
+        incoming = self._ids.streams.get(request_id)
+        if incoming is not None:
+            incoming.failed = True
+            events.append(PieceReceived(request_id))  # the handler wakes, and is cancelled
         events.append(StopReceived(request_id))
 
     def newest(self, request_id: bytes) -> PeerState:
@@ -933,6 +979,7 @@ class PeerState:
 
     def _drop_taken(self, request_id: bytes) -> None:
         self._left(request_id)
+        self._ids.streams.pop(request_id, None)
         taken = self._ids.taken.pop(request_id, None)
         if taken is not None:
             self._unstore(taken)
@@ -968,17 +1015,27 @@ class PeerState:
             raise CallError(msg)
 
     def _send_offer(  # noqa: PLR0913
-        self, ident: _CData, wire_key: _CData, kept: _Open, body: Body, now: int, *, repeat: bool
+        self,
+        ident: _CData,
+        wire_key: _CData,
+        kept: _Open,
+        body: Body | _Writer,
+        now: int,
+        *,
+        repeat: bool,
     ) -> int:
         """Queues the REQUEST that offers ``body``: the header, the key and the offer."""
         self._flush()
         offer = ffi.new("uint8_t[]", lib.RF_OFFER_SIZE)
+        total, tag = (
+            (lib.RF_TOTAL_UNKNOWN, 0) if isinstance(body, _Writer) else (body.size, body.tag)
+        )
         status = lib.rf_request_chunked(
             self._peer,
             ident[0],
             wire_key[0],
-            body.size,
-            body.tag,
+            total,
+            tag,
             kept.deadline,
             repeat,
             now,
@@ -1021,6 +1078,10 @@ class PeerState:
             request_id = next(iter(self._sendable))
             del self._sendable[request_id]
             kept = self._open.get(request_id)
+            if kept is not None and isinstance(kept.body, _Writer):
+                if self._send_stream(request_id, kept.body, now):
+                    return True
+                continue
             if kept is None or not isinstance(kept.body, Body):
                 continue
             self._flush()
@@ -1061,10 +1122,13 @@ class PeerState:
         failed, self._failed = self._failed, []
         return failed
 
-    def _body_start(self, request_id: bytes) -> None:
+    def _body_start(self, request_id: bytes, events: list[Event]) -> None:
         """An offer of a body in chunks, on a new connection or the first time."""
         event = self._event
         total, number = event.total, event.number
+        if total == lib.RF_TOTAL_UNKNOWN:
+            self._stream_start(request_id, events)
+            return
         held = self._ids.held.get(request_id)
         if number == 0 and held is not None:  # the body starts again: nothing of it is kept
             self._drop_held(request_id)
@@ -1095,6 +1159,10 @@ class PeerState:
     def _body_data(self, request_id: bytes, events: list[Event]) -> None:
         """Bytes of a body in chunks: keeps them, and gives the request when it is whole."""
         event = self._event
+        incoming = self._ids.streams.get(request_id)
+        if incoming is not None:
+            self._stream_data(request_id, incoming, events)
+            return
         held = self._ids.held.get(request_id)
         if held is None or event.number != len(held.data):
             self._refuse_body(request_id, lib.RF_END_BUSY)
@@ -1129,6 +1197,7 @@ class PeerState:
 
     def _free_room(self, request_id: bytes) -> None:
         """The handler of a request with a body in chunks ended: its room is free."""
+        self._ids.streams.pop(request_id, None)
         taken = self._ids.taken.get(request_id)
         if taken is not None:
             self._give_back(taken)
@@ -1138,3 +1207,209 @@ class PeerState:
         if taken.room is not None:
             taken.room.give_back(taken.reserved)
             taken.room, taken.reserved = None, 0
+
+    def request_stream(self, request_id: bytes, key: str, deadline: int, now: int) -> None:
+        """Sends a request whose body has no known length, and that is written piece by piece.
+
+        Write the body with ``stream_write``, end it with ``stream_end``, and call ``send_chunk``
+        while ``sends_chunks`` is true. The request is never sent again: a connection that ends
+        fails it, and ``take_cut`` says so. The outcome comes as ``Ended``, once.
+
+        Raises:
+            ValueError: A key that the wire format refuses.
+            CallError: The connection cannot be used, the deadline has passed, too many requests
+                are open, the id is open, or a side takes no streams.
+        """
+        if request_id in self._open:
+            raise CallError(_STATUS[lib.RF_ERR_STATE])
+        self._check_chunks()
+        if self._ready and not self.takes_streams:
+            msg = "the other side takes no streamed bodies"
+            raise CallError(msg)
+        kept = _Open(key.encode(), _Writer(), deadline)
+        status = self._send_request(request_id, kept, now, repeat=False)
+        if status != lib.RF_OK:
+            raise _fail(status)
+        self._open[request_id] = kept
+
+    def _writer(self, request_id: bytes) -> _Writer:
+        kept = self._open.get(request_id)
+        if kept is None or not isinstance(kept.body, _Writer):
+            msg = "the request has no streamed body that is open"
+            raise CallError(msg)
+        return kept.body
+
+    def stream_write(self, request_id: bytes, data: bytes) -> None:
+        """Adds bytes to the streamed body of an open request. They are sent by ``send_chunk``.
+
+        Raises:
+            CallError: The request is not open, or its body was ended.
+        """
+        writer = self._writer(request_id)
+        if writer.ended:
+            msg = "the body was ended"
+            raise CallError(msg)
+        writer.data += data
+        self._sendable[request_id] = None
+
+    def stream_end(self, request_id: bytes) -> None:
+        """Ends the streamed body: the end goes after the bytes that were written.
+
+        Raises:
+            CallError: The request is not open.
+        """
+        writer = self._writer(request_id)
+        writer.ended = True
+        self._sendable[request_id] = None
+
+    def stream_held(self, request_id: bytes) -> int:
+        """Bytes of the streamed body that this side holds: not sent, or not taken yet."""
+        kept = self._open.get(request_id)
+        return len(kept.body.data) if kept is not None and isinstance(kept.body, _Writer) else 0
+
+    def stream_started(self, request_id: bytes) -> bool:
+        """Whether the handler of a streamed request runs: an ACK or a reply arrived."""
+        kept = self._open.get(request_id)
+        return kept is not None and isinstance(kept.body, _Writer) and kept.body.started
+
+    def take_cut(self) -> list[tuple[bytes, bool | None]]:
+        """The streamed requests that a connection that ended failed, and were closed.
+
+        Each one has its id, and whether the handler ran: True after an ACK or a reply, None
+        when none arrived, so the request may or may not have run. The list is emptied.
+        """
+        cut, self._cut = self._cut, []
+        return cut
+
+    def _has_work(self, request_id: bytes) -> bool:
+        """Whether ``send_chunk`` may queue something for the request."""
+        kept = self._open.get(request_id)
+        if kept is None:
+            return False
+        body = kept.body
+        if isinstance(body, _Writer):
+            return body.produced > body.sent or (body.ended and not body.end_sent)
+        return isinstance(body, Body)
+
+    def _started(self, request_id: bytes) -> None:
+        kept = self._open.get(request_id)
+        if kept is not None and isinstance(kept.body, _Writer):
+            kept.body.started = True
+
+    def _stream_acked(self, request_id: bytes, events: list[Event]) -> None:
+        """The other side took bytes of a streamed body: the sender can drop them."""
+        kept = self._open.get(request_id)
+        if kept is None or not isinstance(kept.body, _Writer):
+            return
+        writer = kept.body
+        taken = self._event.number
+        del writer.data[: taken - writer.base]
+        writer.base = taken
+        writer.started = True
+        events.append(BodyAcked(request_id, done=bool(self._event.flags & lib.RF_ACK_DONE)))
+
+    def _send_stream(self, request_id: bytes, writer: _Writer, now: int) -> bool:
+        """Queues the next piece of a streamed body, or its end. False: nothing can go now."""
+        ident = _id(request_id)
+        self._flush()
+        if writer.produced > writer.sent:
+            status = lib.rf_body_next(
+                self._peer,
+                ident[0],
+                min(writer.produced - writer.sent, self.config.chunk),
+                now,
+                self._offset,
+                self._length,
+                self._header,
+            )
+            if status == lib.RF_OK:
+                start = self._offset[0] - writer.base
+                self._out += ffi.buffer(self._header)
+                self._out += writer.data[start : start + self._length[0]]
+                writer.sent += self._length[0]
+                self._sendable[request_id] = None
+                return True
+        elif writer.ended and not writer.end_sent:
+            status = lib.rf_body_end(self._peer, ident[0], now, self._header)
+            if status == lib.RF_OK:
+                self._out += ffi.buffer(self._header)
+                writer.end_sent = True
+                return True
+        else:
+            return False
+        if status not in (
+            lib.RF_BODY_WAIT,
+            lib.RF_ERR_NOT_READY,
+            lib.RF_ERR_UNKNOWN_ID,
+            lib.RF_ERR_EXPIRED,
+        ):
+            raise _fail(status)
+        return False
+
+    def _cut_streams(self) -> None:
+        """A connection ended: the streamed bodies it carried are failed, and never sent again."""
+        for request_id, kept in list(self._open.items()):
+            if isinstance(kept.body, _Writer):
+                self._cut.append((request_id, True if kept.body.started else None))
+                self.abandon(request_id, stop=True)
+        for incoming in self._ids.streams.values():
+            if incoming.owner is self:
+                incoming.failed = True
+
+    def take_piece(self, request_id: bytes) -> bytes | None:
+        """The next piece of a streamed body that the handler did not read, or None.
+
+        The ACK of a piece goes out when the handler takes it, so a handler that reads slowly
+        makes the sender wait. Call ``stream_over`` when this returns None.
+
+        Raises:
+            CallError: The request has no streamed body.
+        """
+        incoming = self._ids.streams.get(request_id)
+        if incoming is None:
+            msg = "the request has no streamed body"
+            raise CallError(msg)
+        if not incoming.pieces:
+            return None
+        piece = incoming.pieces.popleft()
+        incoming.taken += len(piece)
+        lib.rf_body_taken(self._peer, _id(request_id)[0], incoming.taken)
+        self._flush()
+        return piece
+
+    def stream_over(self, request_id: bytes) -> str | None:
+        """Whether a streamed body is over: None while pieces can still come.
+
+        ``"ended"``: the body ended and every piece was taken. ``"failed"``: the connection
+        ended, the sender gave up, or the request is over.
+        """
+        incoming = self._ids.streams.get(request_id)
+        if incoming is None or incoming.failed:
+            return "failed"
+        return "ended" if incoming.last and not incoming.pieces else None
+
+    def _stream_start(self, request_id: bytes, events: list[Event]) -> None:
+        """The offer of a streamed body: the handler runs from now on."""
+        event = self._event
+        if not self._room.take(_WINDOW):
+            self._refuse_body(request_id, lib.RF_END_BUSY)
+            return
+        key = _bytes(event.key).decode()
+        self._ids.streams[request_id] = _Incoming(self)
+        self._take(request_id, event.deadline)
+        taken = self._ids.taken[request_id]
+        taken.room, taken.reserved = self._room, _WINDOW  # until the handler ends
+        events.append(
+            RequestReceived(request_id, key, b"", event.deadline, repeat=False, stream=True)
+        )
+
+    def _stream_data(self, request_id: bytes, incoming: _Incoming, events: list[Event]) -> None:
+        """A piece of a streamed body, or its end. It waits for the handler to take it."""
+        event = self._event
+        piece = _bytes(event.body)
+        incoming.have += len(piece)
+        if piece:
+            incoming.pieces.append(piece)
+        if event.flags & lib.RF_BODY_LAST:
+            incoming.last = True
+        events.append(PieceReceived(request_id))

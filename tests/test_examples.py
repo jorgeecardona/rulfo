@@ -162,6 +162,11 @@ def test_the_large_body_example_prints_what_the_page_shows() -> None:
     assert _example("large_body.py").output() == _shown("large-bodies.md", "It prints")
 
 
+def test_the_stream_body_example_prints_what_the_page_shows() -> None:
+    program = _example("stream_body.py")
+    assert program.output() == _shown("large-bodies.md", "The streamed example prints")
+
+
 def test_the_stream_example_prints_what_the_page_shows() -> None:
     assert _example("stream.py").output() == _shown("python.md", "The stream example prints")
 

@@ -164,7 +164,19 @@ needs:
         who: jorge
         date: 2026-11-29
         quote: "open the rulfo need for streamed bodies"
-      - {kind: secondary, date: 2026-11-29, locator: "docs/model.md#chunks"}
+      - {kind: secondary, date: 2026-11-29, locator: "docs/model.md#stream-body"}
+    proofs:
+      - "test:tests/test_stream_body_peer.py::test_a_minute_of_audio_is_read_while_it_is_sent_and_text_comes_back"
+      - "test:tests/test_stream_body_peer.py::test_a_cut_fails_the_writer_and_the_reader_and_the_handler_keeps_what_it_read"
+      - "test:tests/test_stream_body_peer.py::test_a_handler_that_does_not_read_makes_the_writer_wait"
+      - "test:tests/test_stream_body_peer.py::test_write_nowait_fails_the_body_when_there_is_no_room"
+      - "test:tests/test_stream_body_peer.py::test_leaving_the_block_without_the_outcome_stops_the_handler"
+      - "test:tests/test_stream_body_peer.py::test_a_refused_stream_is_busy_and_never_started"
+      - "test:tests/test_stream_body.py::test_the_sender_keeps_only_what_the_handler_did_not_take"
+      - "test:tests/test_stream_body.py::test_a_cut_fails_the_body_on_both_sides_and_says_if_it_started"
+      - "test:tests/test_stream_poll.py::test_the_c_program_streams_audio_and_reads_text_while_it_sends"
+      - "test:tests/test_stream_body_model.py::test_the_design_keeps_every_invariant_and_ends"
+      - "test:tests/test_stream_body_model.py::test_without_a_rule_its_property_fails"
 
   - id: RF-19
     text: >

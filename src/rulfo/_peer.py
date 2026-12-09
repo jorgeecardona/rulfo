@@ -9,7 +9,7 @@ import os
 import sys
 import time
 from collections import deque
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 
 from rulfo._body import Body
@@ -17,6 +17,11 @@ from rulfo._state import Ids, PeerState, Room
 from rulfo._store import Store
 from rulfo._transport import Transport
 from rulfo._types import (
+    BodyAcked,
+    BodyCut,
+    BodyEnded,
+    BodyFailed,
+    BodyOverflow,
     Busy,
     CallError,
     Closed,
@@ -27,6 +32,7 @@ from rulfo._types import (
     Outcome,
     Overloaded,
     PeerClosed,
+    PieceReceived,
     ProtocolError,
     Ready,
     Reply,
@@ -111,6 +117,7 @@ class _Run:
     done: bool = False
     stopped: bool = False  # the requester stopped waiting: nothing more is sent
     task: asyncio.Task[None] | None = None
+    wake: asyncio.Event = field(default_factory=asyncio.Event)  # a piece arrived, or it failed
 
 
 @dataclass(eq=False)
@@ -321,14 +328,33 @@ class Request:
         remaining: Callable[[], float],
         send: Callable[[bytes, bool], Awaitable[None]],
         caller: str,
+        pieces: Callable[[], AsyncIterator[bytes]] | None = None,
     ) -> None:
         self.caller = caller
         self.id = event.id
         self.key = event.key
         self.body = event.body
         self.repeat = event.repeat
+        self.streamed = event.stream
         self._remaining = remaining
         self._send = send
+        self._pieces = pieces
+
+    def pieces(self) -> AsyncIterator[bytes]:
+        """The pieces of a streamed body, as they arrive.
+
+        Use ``async for piece in request.pieces()``. The loop ends when the sender ended the body.
+        The sender waits for the handler: a piece is acknowledged when the loop takes it.
+
+        Raises:
+            RuntimeError: The body is not a streamed body: ``body`` has it.
+            BodyFailed: In the loop, when the connection ended or the sender gave up. The handler
+                can keep what it read. Its replies are dropped.
+        """
+        if self._pieces is None:
+            msg = "the body of this request is not streamed: read request.body"
+            raise RuntimeError(msg)
+        return self._pieces()
 
     def remaining(self) -> float:
         """Seconds until the deadline, 0 after it. The handler is cancelled then.
@@ -351,6 +377,100 @@ class Request:
 
 
 Handler = Callable[[Request], Awaitable[bytes | None]]
+
+
+class Call:
+    """A request whose body is written piece by piece, from ``Peer.open``.
+
+    Write the body with ``write`` (or ``write_nowait``), end it with ``end``, read the replies
+    with ``replies`` while you write, and get the outcome with ``result``. Leaving the
+    ``async with`` block before the outcome gives up: the other side is told to stop.
+    """
+
+    def __init__(self, peer: Peer, request_id: bytes, pending: _Pending) -> None:
+        self._peer = peer
+        self._id = request_id
+        self._pending = pending
+        self._ended = False
+
+    @property
+    def replies(self) -> Stream:
+        """The replies of the handler, as they arrive. See ``Peer.stream``."""
+        return Stream(self._pending, self._peer._notify)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+
+    def _check(self) -> None:
+        """Raises when the body cannot go on: the handler ended the request, or it failed."""
+        future = self._pending.future
+        if future.done():
+            raise future.exception() or BodyEnded(future.result())
+        if self._ended:
+            msg = "the body was ended"
+            raise RuntimeError(msg)
+
+    async def write(self, data: bytes) -> None:
+        """Adds bytes to the body. It waits while this side holds more than ``Config.stream_buffer``.
+
+        Raises:
+            BodyEnded: The handler ended the request before the body. Its ``result`` has the
+                outcome.
+            BodyCut: The connection ended: the body is failed for good. ``started`` says whether
+                the handler ran.
+            PeerClosed: ``aclose`` was called.
+            RuntimeError: The body was ended.
+        """
+        peer = self._peer
+        limit = peer.config.stream_buffer
+        while True:
+            self._check()
+            held = peer._state.stream_held(self._id)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+            if held == 0 or held + len(data) <= limit:
+                break
+            await peer._changed.wait()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        peer._state.stream_write(self._id, data)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        peer._after()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+
+    def write_nowait(self, data: bytes) -> None:
+        """Adds bytes to the body, or fails it when there is no room. It never waits.
+
+        A program that must not lose a piece, such as a microphone, calls this: a body with a
+        gap is worse than a body that failed. A failed body is given up, and the other side is
+        told to stop.
+
+        Raises:
+            BodyOverflow: The bytes held plus ``data`` are above ``Config.stream_buffer``.
+            BodyEnded, BodyCut, PeerClosed, RuntimeError: As ``write``.
+        """
+        peer = self._peer
+        self._check()
+        held = peer._state.stream_held(self._id)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        if held and held + len(data) > peer.config.stream_buffer:
+            error = BodyOverflow("the body does not fit: the other side takes it too slowly")
+            if not self._pending.future.done():
+                self._pending.future.set_exception(error)
+            peer._leave(self._id, self._pending)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+            raise error
+        peer._state.stream_write(self._id, data)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        peer._after()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+
+    async def end(self) -> None:
+        """Ends the body. The end goes after the bytes that were written.
+
+        Raises:
+            BodyEnded, BodyCut, PeerClosed: As ``write``.
+        """
+        self._check()
+        self._ended = True
+        self._peer._state.stream_end(self._id)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        self._peer._after()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+
+    async def result(self) -> Result:
+        """Waits for the outcome, and returns it with the replies that nobody read.
+
+        Raises:
+            BodyCut: The connection ended, so the body failed for good.
+            PeerClosed: ``aclose`` was called.
+        """
+        return await self._pending.future
 
 
 class Peer:
@@ -679,6 +799,52 @@ class Peer:
         finally:
             self._calls -= 1
 
+    @contextlib.asynccontextmanager
+    async def open(
+        self,
+        key: str,
+        *,
+        timeout: float,  # noqa: ASYNC109 -- the deadline that goes on the wire
+    ) -> AsyncGenerator[Call]:
+        """Sends a request whose body is written while it is sent, such as live audio.
+
+        ``async with peer.open("listen", timeout=3600) as call:`` sends the request, and then
+        ``await call.write(piece)`` sends pieces, ``await call.end()`` ends the body and
+        ``call.replies`` gives the replies while you write. The handler reads the pieces with
+        ``Request.pieces`` and starts at the first one. The body is never sent again: a cut
+        fails it (``BodyCut``). The deadline covers the whole body: choose it for the longest
+        recording, and raise ``Config.max_deadline`` on both sides when it is above an hour.
+
+        Leaving the block before the outcome gives up: the other side is told to stop, and its
+        handler is cancelled. Wait for ``call.result()`` inside the block.
+
+        Both sides need ``Config.max_bodies`` above 0.
+
+        Raises:
+            ValueError: An empty key, or a timeout out of range.
+            CallError: A side takes no streamed bodies.
+            PeerClosed: ``aclose`` was called.
+        """
+        check_request(key, b"", self.config.max_length)
+        deadline = self._clock() + timeout_ms(timeout)
+        request_id = os.urandom(_ID_SIZE)
+        pending = _Pending(asyncio.get_running_loop().create_future(), stream=True)
+        pending.future.add_done_callback(lambda _: pending.arrived.set())
+        self._calls += 1
+        try:
+            outcome = await self._send(
+                request_id, key, b"", deadline, pending, sent_before=False, stream=True
+            )
+            if outcome is not None:
+                pending.future.set_result(Result(outcome, ()))
+            try:
+                yield Call(self, request_id, pending)
+            finally:
+                pending.left = True
+                self._leave(request_id, pending)
+        finally:
+            self._calls -= 1
+
     def put(self, key: str, body: bytes) -> int:
         """Sets the value of ``key`` in the store and returns its version. It never waits.
 
@@ -814,6 +980,14 @@ class Peer:
                 if not sent:  # the next ACK wakes this task
                     break
 
+    def _fail_cut(self) -> None:
+        """Ends the calls of the streamed bodies that a connection that ended failed."""
+        for request_id, started in self._state.take_cut():
+            pending = self._pending.pop(request_id, None)
+            if pending is not None and not pending.future.done():
+                pending.future.set_exception(BodyCut(started))
+            self._notify()
+
     def _fail_bodies(self) -> None:
         """Ends the calls whose ``Body`` cannot be read."""
         for request_id, error in self._state.take_failed():
@@ -856,6 +1030,7 @@ class Peer:
         pending: _Pending,
         *,
         sent_before: bool,
+        stream: bool = False,
     ) -> Outcome | None:
         """Sends the request when it can be sent. Returns the outcome of one that was not."""
         while True:
@@ -876,7 +1051,10 @@ class Peer:
             with contextlib.suppress(TimeoutError):
                 async with asyncio.timeout(min(deadline - now, _LONGEST_WAIT_MS) / 1000):
                     await self._changed.wait()
-        self._state.request(request_id, key, body, deadline, now, sent_before=sent_before)
+        if stream:
+            self._state.request_stream(request_id, key, deadline, now)
+        else:
+            self._state.request(request_id, key, body, deadline, now, sent_before=sent_before)
         self._pending[request_id] = pending
         self._after()
         return None
@@ -1075,6 +1253,9 @@ class Peer:
         if self._link is link:
             self._link = None
             self._state.disconnected()
+            self._fail_cut()
+            for run in self._handling.values():
+                run.wake.set()  # a streamed body that this connection carried is failed
             self._after()
             self._notify()
             self._connection_changed()
@@ -1108,6 +1289,11 @@ class Peer:
                     if pending is not None and not pending.future.done():
                         pending.future.set_exception(CallError(reason))
                     self._notify()
+                case PieceReceived(request_id):
+                    if run := self._handling.get(request_id):
+                        run.wake.set()
+                case BodyAcked():
+                    self._notify()  # a call of ``write`` waits for room
                 case RequestReceived():
                     self._start(event)
                 case StopReceived(request_id):
@@ -1142,8 +1328,27 @@ class Peer:
     def _stop(run: _Run) -> None:
         """Cancels a handler whose requester stopped waiting (rule 18)."""
         run.stopped = True
+        run.wake.set()
         if run.task is not None:
             run.task.cancel()
+
+    async def _pieces(self, request_id: bytes, run: _Run) -> AsyncIterator[bytes]:
+        """The pieces of the streamed body of a request, for its handler."""
+        while True:
+            run.wake.clear()  # no await until the wait: a piece that arrives later sets it
+            piece = self._state.take_piece(request_id)
+            if piece is not None:
+                self._after()  # the ACK waits in the state
+                yield piece
+                continue
+            over = self._state.stream_over(request_id)
+            if over == "ended":
+                self._after()
+                return
+            if over == "failed":
+                msg = "the streamed body failed: the connection ended or the sender gave up"
+                raise BodyFailed(msg)
+            await run.wake.wait()
 
     def _handled(self, request_id: bytes, run: _Run, task: asyncio.Task[None]) -> None:
         self._running.discard(task)
@@ -1215,7 +1420,10 @@ class Peer:
         def send(body: bytes, error: bool) -> Awaitable[None]:  # noqa: FBT001
             return self._reply(event.id, run, body, error=error)
 
-        request = Request(event, remaining, send, self.name)
+        def pieces() -> AsyncIterator[bytes]:
+            return self._pieces(event.id, run)
+
+        request = Request(event, remaining, send, self.name, pieces if event.stream else None)
         limit = asyncio.timeout(remaining())
         try:
             async with limit:

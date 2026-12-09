@@ -185,7 +185,8 @@ static void test_header_rules(void) {
         {0x0F, 0, 0, 0, RF_ERR_KIND},
         {RF_ACK, 0, 0, 9, RF_OK},
         {RF_ACK, RF_BODY_REPLY, 0, 0, RF_OK},
-        {RF_ACK, 0x02, 0, 0, RF_ERR_FLAGS},
+        {RF_ACK, RF_ACK_DONE, 0, 0, RF_OK},
+        {RF_ACK, 0x04, 0, 0, RF_ERR_FLAGS},
         {RF_ACK, 0, 1, 0, RF_ERR_KEY},
         {0x15, 0, 0, 0, RF_ERR_KIND}, /* reserved */
         {0xFF, 0, 0, 0, RF_ERR_KIND},
@@ -224,7 +225,9 @@ static void test_bodies_of_chunks(void) {
     CHECK(chunk_header(RF_DATA, RF_BODY_REPLY, 0, RF_CHUNK_MAX) == RF_OK);
     CHECK(chunk_header(RF_DATA, 0, 0, 0) == RF_ERR_BODY);
     CHECK(chunk_header(RF_DATA, 0, 0, RF_CHUNK_MAX + 1) == RF_ERR_BODY);
-    CHECK(chunk_header(RF_DATA, 0x02, 0, 1) == RF_ERR_FLAGS);
+    CHECK(chunk_header(RF_DATA, RF_DATA_LAST, 0, 1) == RF_OK);
+    CHECK(chunk_header(RF_DATA, RF_DATA_LAST, 0, 0) == RF_OK); /* the end has no bytes */
+    CHECK(chunk_header(RF_DATA, 0x04, 0, 1) == RF_ERR_FLAGS);
     CHECK(chunk_header(RF_DATA, 0, 1, 1) == RF_ERR_KEY);
     CHECK(chunk_header(RF_ACK, 0, 0, 1) == RF_ERR_BODY);
 }
