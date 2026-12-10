@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The C core reads and writes the datagrams of `latest` over UDP and says whether a watcher takes
   a VALUE. Nothing sends them yet.
+- `Server(name_stores=rulfo.NameStores())` holds a value for one client:
+  `server.put(key, body, name=...)`. A client reads only the values of its own name.
 
 ## [0.1.45] - 2026-12-09
 

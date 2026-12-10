@@ -187,6 +187,12 @@ def test_the_presence_example_prints_what_the_page_shows() -> None:
     assert _example("presence.py").output() == _shown("server.md", "The presence example prints")
 
 
+def test_the_name_values_example_prints_what_the_page_shows() -> None:
+    assert _example("name_values.py").output() == _shown(
+        "server.md", "The name values example prints"
+    )
+
+
 def test_the_work_example_prints_what_the_page_shows() -> None:
     assert _example("work.py").output() == _shown("server.md", "The work example prints")
 

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 from rulfo._body import Body
 from rulfo._state import Ids, PeerState, Room
-from rulfo._store import Store
+from rulfo._store import Store, Values
 from rulfo._transport import Transport
 from rulfo._types import (
     BodyAcked,
@@ -508,12 +508,17 @@ class Peer:
         store: Store | None = None,
         _party: Party | None = None,  # Server sets it, for names that are one party
         _room: Room | None = None,  # Server sets it: the memory for bodies in chunks of all names
+        _values: Values | None = None,  # Server sets it: what the watches of this name read
     ) -> None:
         self.name = name
         self._store = store
+        values = store if _values is None else _values
+        self._largest_value = 0 if values is None else values.max_value
         self._calls = 0  # calls of request and request_copy that have not returned
         ids = None if _party is None else _party.ids
-        self._state = PeerState(config, store=store, on_due=self._on_due, ids=ids, room=_room)
+        self._state = PeerState(
+            config, store=store, on_due=self._on_due, ids=ids, room=_room, _values=_values
+        )
         # The other Peers of the party, found by their state.
         self._mates: dict[PeerState, Peer] = {} if _party is None else _party.peers
         if _party is not None:
@@ -1138,7 +1143,7 @@ class Peer:
             + config.max_length
             + config.replay_bytes
             + self._state.open_bytes
-            + (self._store.max_value if self._store is not None else 0)
+            + self._largest_value
         )
 
     def _after(self) -> None:

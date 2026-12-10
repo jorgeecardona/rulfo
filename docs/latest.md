@@ -24,6 +24,7 @@ Give the `Server` or the `Peer` a `Store`, and call `put`:
 - `put` and `remove` do not wait and are not coroutines. They change the store and return.
 - `server.remove(key)` makes the key have no value. Watchers get that as a value, too.
 - A `Server` has one store for all its clients. Each client that watches a key gets its value.
+  For a value that only one client may read, see [A value for one client](#a-value-for-one-client).
 - Without `store=`, `put` raises `RuntimeError`, and the other side cannot watch.
 
 ## Watch a key
@@ -86,6 +87,23 @@ worker-1: b'ready'
 `Server.watch` works before the name connects. The server keeps the `Peer` of that name until
 `close`, so close the watches of clients that will not come back.
 
+## A value for one client
+
+With one store, every client can watch every key. Give the `Server` a `name_stores` when each
+client has its own value, and no client may read the value of another one:
+
+```python
+--8<-- "examples/name_values.py:holder"
+```
+
+- Each name has a store of its own. A watch reads only the store of the name that your program
+  passed to `serve`.
+- `node-1` and `node-2` both call `watch("sync")`. Each one gets its own value.
+- A key that only another name has gives "no value", as a key that nobody has.
+
+[A value for one name](server.md#a-value-for-one-name) has the whole example, what is
+protected and what is not, and the limits.
+
 ## Reconnects
 
 A watch stays open when the connection ends. Nothing needs to be called again.
@@ -115,6 +133,9 @@ A watch stays open when the connection ends. Nothing needs to be called again.
 | `rulfo.PeerClosed` | `watch`, `get`, the loop | `aclose` was called. | Stop using this `Peer` or `Server`. |
 | `ValueError` | `put`, `remove`, `watch` | A key that is not 1 to 65 535 bytes of UTF-8, or a value or a store above the limits of the `Store`. | Fix the call. A call that raises changes nothing. |
 | `RuntimeError` | `put`, `remove` | This `Peer` or `Server` has no store. | Pass `store=rulfo.Store()`. |
+| `RuntimeError` | `put`, `remove` with `name`, `remove_all` | This `Server` has no `name_stores`. | Pass `name_stores=rulfo.NameStores()`. |
+| `ValueError` | `put`, `remove` of a `Server` with `name_stores` | A shared key with `name`, or a key by name without `name`. | Pass `name` for a key by name only. |
+| `ValueError` | `put` with `name` | `NameStores.max_names` names have a value, or the value is above a limit of the name. | Call `remove_all` for names that will not come back, or raise the limit. |
 | `rulfo.ProtocolError` | `serve` of the watcher | A value above the `Config.max_value` of the watcher. `error.status` is `RF_ERR_LENGTH`. | Keep `Store(max_value=...)` of the holder at or below `Config.max_value` of every watcher. The defaults are equal. Until then each reconnect sends the value again and ends the same way. |
 
 A watch that failed keeps its last value in `watch.value`, with `watch.live` False.
@@ -131,6 +152,9 @@ The limits, with their defaults:
 | `Config.max_watches` | 64 | Watches this side has open. |
 | `Config.max_watched` | 64 | Watches this side keeps for the other party on one connection. |
 | `Config.max_value` | 1 MiB | The largest value a watcher accepts. |
+
+A `Server` with `name_stores` has these limits for each name:
+[Memory and names that go away](server.md#memory-and-names-that-go-away).
 
 Memory:
 

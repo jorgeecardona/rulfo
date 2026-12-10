@@ -165,6 +165,8 @@ schema, or a language other than Python. rulfo has none of them.
   after 30 s without a byte.
 - Who is connected: with `Server(presence_key=...)` the clients watch the list of the names that
   have a connection.
+- A value for one client: with `Server(name_stores=...)` each client reads only the values of
+  its own name. See [Server](https://cardona-oss.gitlab.io/rulfo/server/#a-value-for-one-name).
 - Many clients: `rulfo.Server` keeps one `Peer` for each name, and your program accepts the
   connections.
 - One task for one of several workers: `Server.request_one` passes a task on when a worker is

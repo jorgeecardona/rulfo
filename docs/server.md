@@ -145,6 +145,92 @@ The presence example prints:
   is smaller), or the other values filled `max_bytes`. The server logs an error, keeps the
   earlier value and writes the list again at the next connect or disconnect.
 
+## A value for one name
+
+Use `name_stores` when each client has its own value for a key, and no client may read the
+value of another one: a desired state, a certificate, a secret.
+
+```python
+--8<-- "examples/name_values.py:holder"
+```
+
+- `put(key, body, name=...)` sets the value for one name. `remove(key, name=...)` removes it.
+- The name is the one that you pass to `serve`.
+- The name does not need a connection. The value waits for it.
+- All clients use the same key. Do not put the name in the key.
+
+Each client watches the key as on the [Latest value](latest.md) page:
+
+```python
+--8<-- "examples/name_values.py:watcher"
+```
+
+The name values example prints:
+
+```text
+node-1: b'containers of node-1'
+node-2: b'containers of node-2'
+node-1 asks for the certificate: None
+node-1: no value
+names with values: ('node-2',)
+```
+
+How a key is read:
+
+- A watch reads the store of the name of its connection. No key reaches the store of another
+  name.
+- Every key is by name, with two exceptions: the `presence_key`, and the keys that you list in
+  `NameStores(shared_keys=...)`. Every name reads those from one shared store, and `put`
+  takes them without `name`.
+- A key is shared or by name, never both. `put` with `name` raises `ValueError` for a shared
+  key. `put` without `name` raises `ValueError` for a key by name.
+- The split cannot change while the `Server` runs. Each store has its own versions, and a
+  watcher drops a lower version. A watch that moved to another store could lose a value.
+- Each name has its own versions: 1, 2, 3 and so on.
+- A new connection with the same name gets the values of the name.
+- Names that are one party with `party_of` do not share their values.
+
+### What is protected
+
+A client that connects as `node-1` cannot learn from rulfo:
+
+- A value of another name.
+- Whether another name has a value for a key. The answer is "no value" with the version of its
+  own store, as for a key that nobody has.
+- How often the values of another name change. A `put` for `node-2` sends nothing to `node-1`,
+  and it does not change the versions that `node-1` sees.
+
+rulfo never refuses a watch for these keys, so there is no "refused" answer to compare.
+
+What is not protected:
+
+- The name. rulfo does not check it. A connection that you pass to `serve` as `node-1` reads
+  every value of `node-1`. Check the name first: see [Check who is calling](#check-who-is-calling).
+- The bytes on the network. Use [TLS](#tls).
+- The shared keys and the `presence_key`. Every name reads them, and the presence list has
+  every name in it.
+- Time. All names share one event loop, so a client can measure that the server is busy.
+- The server process. Your program reads every value, and rulfo keeps them in memory as they
+  are.
+
+### Memory and names that go away
+
+| Setting | Default | What it limits |
+|---|---|---|
+| `NameStores(max_names=...)` | 1024 | Names that have a value, connected or not. |
+| `NameStores(max_keys=...)` | 16 | Keys of one name that have a value. |
+| `NameStores(max_bytes=...)` | 1 MiB | All keys and values of one name together. |
+| `NameStores(max_value=...)` | 1 MiB | One value. Not above `Config.max_length`. |
+
+- The most memory is `max_names` times `max_bytes`: 1 GiB with the defaults.
+- A `put` above a limit raises `ValueError` and changes nothing.
+- A value stays until you remove it, also when the name has no connection.
+- Call `server.remove_all(name)` for a name that will not come back. It removes every value of
+  the name and returns how many there were.
+- `server.names_with_values` is a tuple of the names that have a value, sorted.
+- A store with no value takes no memory after the `Peer` of its name is dropped.
+- Nothing is written to disk. After a restart, `put` the values again. The versions start at 1.
+
 ## One task for one of several workers
 
 `server.request_one` takes a list of names and gives the task to one of them: a worker that is
@@ -207,6 +293,8 @@ server = rulfo.Server(handlers=handlers, party_of=party_of)
 
 - No listener. Your program calls `asyncio.start_server` or its web framework.
 - No authentication and no encryption. See the two sections above.
+- No rule for who may watch which key of one store. For values that only one client may read,
+  use [A value for one name](#a-value-for-one-name).
 - No call that waits for a name to connect. Look at `server.connected`, as the example does.
   `request_copy` with `sent_before=True` waits for the name: see
   [A second process takes over](python.md#a-second-process-takes-over).

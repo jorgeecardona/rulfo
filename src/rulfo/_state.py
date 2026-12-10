@@ -10,7 +10,7 @@ from typing import Any
 
 from rulfo._body import Body, BodyChanged
 from rulfo._core import ffi, lib
-from rulfo._store import Store
+from rulfo._store import Store, Values
 from rulfo._types import (
     BodyAcked,
     CallError,
@@ -284,12 +284,14 @@ class PeerState:
         on_due: Callable[[], None] | None = None,
         ids: Ids | None = None,
         room: Room | None = None,
+        _values: Values | None = None,  # Server sets it, in place of ``store``: a NameView
     ) -> None:
         self.config = config or Config()
-        if store is not None and store.max_value > self.config.max_length:
-            msg = f"max_value of the store ({store.max_value}) is above max_length"
+        values = store if _values is None else _values
+        if values is not None and values.max_value > self.config.max_length:
+            msg = f"max_value of the store ({values.max_value}) is above max_length"
             raise ValueError(msg)
-        settings = _config(self.config, holds=store is not None)
+        settings = _config(self.config, holds=values is not None)
         if ids is not None:
             settings.max_ids = 0  # they are in the shared store
         size = lib.rf_peer_size(settings)
@@ -321,7 +323,7 @@ class PeerState:
         self._out = bytearray()
         self._ready = False
         self._open: dict[bytes, _Open] = {}
-        self._values = store
+        self._values = values
         self._on_due = on_due
         self._watches: dict[bytes, WatchState] = {}  # the open watches of this side
         # What this side keeps for the other party, for one connection: the key of each watch,

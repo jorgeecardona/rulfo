@@ -23,6 +23,8 @@ Every public name of `rulfo`, from the docstrings. Start with `Peer` for one rem
 
 ::: rulfo.Store
 
+::: rulfo.NameStores
+
 ::: rulfo.Value
 
 ::: rulfo.Outcome
