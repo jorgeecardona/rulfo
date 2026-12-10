@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -61,7 +61,8 @@ class NameStores:
     only the store of the name of its connection. ``Server.put(key, body, name=...)`` sets a
     value for one name.
 
-    The most memory is ``max_names`` times ``max_bytes``: 1 GiB with the defaults.
+    The stores by name hold at most ``max_names`` times ``max_bytes``: 1 GiB with the defaults.
+    The ``Server`` uses more than that: see "Memory for each client" in the Server page.
 
     Args:
         max_names: Names that can have a value at one time, connected or not.
@@ -72,9 +73,11 @@ class NameStores:
         shared_keys: Keys that every name reads from the one shared store of the ``Server``.
             ``Server.put`` sets them without ``name``. The ``presence_key`` is one of them
             without being listed. Every other key is by name. The split never changes.
+            Pass a set, a list or a tuple of keys. One key alone is ``{"motd"}``.
 
     Raises:
         ValueError: A negative limit, or a shared key that is not 1 to 65 535 bytes of UTF-8.
+        TypeError: ``shared_keys`` is one ``str`` or ``bytes``, or a key in it is not a ``str``.
     """
 
     max_names: int = 1024
@@ -87,9 +90,18 @@ class NameStores:
         if min(self.max_names, self.max_keys, self.max_bytes, self.max_value) < 0:
             msg = "a limit of the name stores cannot be negative"
             raise ValueError(msg)
-        object.__setattr__(self, "shared_keys", frozenset(self.shared_keys))
-        for key in self.shared_keys:
+        given: Iterable[object] = self.shared_keys
+        if isinstance(given, str | bytes):
+            # frozenset("motd") is the four keys m, o, t and d.
+            msg = f"shared_keys is a set of keys, not one {type(given).__name__}: {given!r}"
+            raise TypeError(msg)
+        keys: frozenset[object] = frozenset(given)
+        for key in keys:
+            if not isinstance(key, str):
+                msg = f"a shared key is a str, not {type(key).__name__}: {key!r}"
+                raise TypeError(msg)
             key_size(key)
+        object.__setattr__(self, "shared_keys", keys)
 
     def store(self) -> Store:
         """A new, empty store with the limits of one name."""

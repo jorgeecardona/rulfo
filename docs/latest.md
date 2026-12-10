@@ -24,7 +24,7 @@ Give the `Server` or the `Peer` a `Store`, and call `put`:
 - `put` and `remove` do not wait and are not coroutines. They change the store and return.
 - `server.remove(key)` makes the key have no value. Watchers get that as a value, too.
 - A `Server` has one store for all its clients. Each client that watches a key gets its value.
-  For a value that only one client may read, see [A value for one client](#a-value-for-one-client).
+  For a value that only one name may read, see [A value for one name](#a-value-for-one-name).
 - Without `store=`, `put` raises `RuntimeError`, and the other side cannot watch.
 
 ## Watch a key
@@ -87,10 +87,10 @@ worker-1: b'ready'
 `Server.watch` works before the name connects. The server keeps the `Peer` of that name until
 `close`, so close the watches of clients that will not come back.
 
-## A value for one client
+## A value for one name
 
-With one store, every client can watch every key. Give the `Server` a `name_stores` when each
-client has its own value, and no client may read the value of another one:
+With one store, every name can watch every key. Give the `Server` a `name_stores` when each
+name has its own value, and no name may read the value of another one:
 
 ```python
 --8<-- "examples/name_values.py:holder"
@@ -117,6 +117,13 @@ A watch stays open when the connection ends. Nothing needs to be called again.
 - A holder that restarted has a new store, and its versions start again at 1. The watcher takes
   its first value, also with a lower version. Compare versions only on one connection, or pass
   your own with `Store.put(key, body, version=...)`.
+- `Server.put(key, body, name=...)` takes no version. The versions of a name also start again at
+  1 when the server drops its store: the name has no value and no `Peer`. Compare them only on
+  one connection. The watcher of rulfo does that (rule 9 of [latest](operations.md#latest)).
+- A holder that restarted has no value until its program calls `put` again. A watcher that
+  connects before that gets "no value" with `live` True, the same answer as after `remove`.
+  On a `Server`, `put` the values of every name before the first `serve`.
+- In the watcher, treat "no value" as "keep the current state", unless you mean "stop" with it.
 - Each reconnect sends every watched value again. 1000 watches of 1 MiB are 1 GiB for each
   reconnect. Keep values small, and sleep in the reconnect loop.
 - Two processes that connect to one `Server` with the same name replace each other. Each turn

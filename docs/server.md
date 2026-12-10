@@ -147,8 +147,8 @@ The presence example prints:
 
 ## A value for one name
 
-Use `name_stores` when each client has its own value for a key, and no client may read the
-value of another one: a desired state, a certificate, a secret.
+Use `name_stores` when each name has its own value for a key, and no name may read the value
+of another one: a desired state, a certificate, a secret.
 
 ```python
 --8<-- "examples/name_values.py:holder"
@@ -156,10 +156,12 @@ value of another one: a desired state, a certificate, a secret.
 
 - `put(key, body, name=...)` sets the value for one name. `remove(key, name=...)` removes it.
 - The name is the one that you pass to `serve`.
-- The name does not need a connection. The value waits for it.
-- All clients use the same key. Do not put the name in the key.
+- The name does not need a connection. The name gets it when it connects.
+- All names use the same key. Do not put the name in the key.
+- Call `put`, `remove` and `remove_all` from the event loop of the `Server`. From another
+  thread use `loop.call_soon_threadsafe(lambda: server.put(key, body, name=name))`.
 
-Each client watches the key as on the [Latest value](latest.md) page:
+Each name watches the key as on the [Latest value](latest.md) page:
 
 ```python
 --8<-- "examples/name_values.py:watcher"
@@ -182,17 +184,25 @@ How a key is read:
 - Every key is by name, with two exceptions: the `presence_key`, and the keys that you list in
   `NameStores(shared_keys=...)`. Every name reads those from one shared store, and `put`
   takes them without `name`.
+- The `presence_key` is a shared key that the server writes. rulfo does not refuse
+  `server.put(presence_key, ...)` or `server.remove(presence_key)` without `name`: your program
+  can write the list that every name reads. Do not call them.
 - A key is shared or by name, never both. `put` with `name` raises `ValueError` for a shared
   key. `put` without `name` raises `ValueError` for a key by name.
 - The split cannot change while the `Server` runs. Each store has its own versions, and a
   watcher drops a lower version. A watch that moved to another store could lose a value.
-- Each name has its own versions: 1, 2, 3 and so on.
+- Each name has its own versions: 1, 2, 3 and so on. `put` with `name` takes no version.
+- The versions of a name start again at 1 after a restart, and when its store is dropped: the
+  name has no value and no `Peer`. Compare versions only on one connection. The watcher of
+  rulfo does that (rule 9 of [latest](operations.md#latest)).
+- There is no counter for the whole server. It would show one name how often the values of the
+  other names change.
 - A new connection with the same name gets the values of the name.
 - Names that are one party with `party_of` do not share their values.
 
 ### What is protected
 
-A client that connects as `node-1` cannot learn from rulfo:
+A connection with the name `node-1` cannot learn from rulfo:
 
 - A value of another name.
 - Whether another name has a value for a key. The answer is "no value" with the version of its
@@ -206,10 +216,13 @@ What is not protected:
 
 - The name. rulfo does not check it. A connection that you pass to `serve` as `node-1` reads
   every value of `node-1`. Check the name first: see [Check who is calling](#check-who-is-calling).
+- The spelling of a name. rulfo compares names byte for byte: `A` and `a`, `a ` and `a`, and
+  `é` in NFC and in NFD are separate names with separate stores. Normalise a name once, before
+  `serve` and before `put`.
 - The bytes on the network. Use [TLS](#tls).
 - The shared keys and the `presence_key`. Every name reads them, and the presence list has
   every name in it.
-- Time. All names share one event loop, so a client can measure that the server is busy.
+- Time. All names share one event loop, so a name can measure that the server is busy.
 - The server process. Your program reads every value, and rulfo keeps them in memory as they
   are.
 
@@ -222,14 +235,24 @@ What is not protected:
 | `NameStores(max_bytes=...)` | 1 MiB | All keys and values of one name together. |
 | `NameStores(max_value=...)` | 1 MiB | One value. Not above `Config.max_length`. |
 
-- The most memory is `max_names` times `max_bytes`: 1 GiB with the defaults.
+- The stores by name hold at most `max_names` times `max_bytes`: 1 GiB with the defaults.
+- The server uses more than that: one value that is being sent for each connection, the
+  shared store that `presence_key` or `shared_keys` makes (64 MiB by default), and one empty
+  store for each connected name without a value. For the memory of each `Peer`, see
+  [Memory for each client](#memory-for-each-client).
 - A `put` above a limit raises `ValueError` and changes nothing.
 - A value stays until you remove it, also when the name has no connection.
 - Call `server.remove_all(name)` for a name that will not come back. It removes every value of
   the name and returns how many there were.
 - `server.names_with_values` is a tuple of the names that have a value, sorted.
 - A store with no value takes no memory after the `Peer` of its name is dropped.
-- Nothing is written to disk. After a restart, `put` the values again. The versions start at 1.
+- Nothing is written to disk. After a restart, `put` the values of every name before the first
+  `serve`. The versions start at 1.
+- A name that connects before its `put` gets "no value". That is the same answer as after
+  `remove`, and it is live.
+- In the watcher, treat "no value" as "keep the current state", unless you mean "stop" with
+  it. A watcher that stops its work on "no value" stops it after each restart of the server,
+  until the `put`.
 
 ## One task for one of several workers
 

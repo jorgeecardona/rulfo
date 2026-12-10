@@ -388,9 +388,9 @@ Where the code differs from the model, by design:
   which is the version of the model's key.
 
 It does not replay the actions of the broken variants, the stores by name of rule 15, bytes cut
-inside a frame, more than one key, or more than one watch on a connection. `tests/test_peer_state_latest.py` and
-`tests/test_store.py` cover the last three, the limits, a side that is holder and watcher, and a
-peer without the values bit.
+inside a frame, more than one key, or more than one watch on a connection.
+`tests/test_peer_state_latest.py` and `tests/test_store.py` cover the last three, the limits, a
+side that is holder and watcher, and a peer without the values bit.
 
 ### What it does not prove
 
@@ -398,6 +398,8 @@ peer without the values bit.
   to the right watch, or that versions are for the whole store.
 - Shared keys next to the stores by name, and more than two names. `tests/test_name_stores.py`
   tests them on a `Server`.
+- A store that is dropped and made again. The model has no such store, and no shared store:
+  each of its two stores stays for the whole run. Only `tests/test_name_stores.py` covers them.
 - That the name of a connection is the right one. The model gives each watcher its name. In the
   code the program passes it to `Server.serve`.
 - Time. A put for one name takes time on the event loop that all names share.

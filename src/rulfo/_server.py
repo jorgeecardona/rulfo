@@ -22,6 +22,16 @@ _ID_SIZE = 16  # bytes of a request id
 _NO_NAMES = "this Server has no values by name: pass name_stores=rulfo.NameStores()"
 
 
+def _check_name(name: object) -> None:
+    """Raises ``TypeError`` for a name that is not a ``str``.
+
+    ``serve`` looks a name up as a ``str``, so a value under ``b"node-1"`` or ``0`` is never read.
+    """
+    if not isinstance(name, str):
+        msg = f"a name is a str, not {type(name).__name__}: {name!r}"
+        raise TypeError(msg)
+
+
 @dataclass(eq=False)
 class _Party:
     peer: Peer
@@ -352,9 +362,11 @@ class Server:
                 on a ``Server`` with ``name_stores``: a key that is not shared.
             RuntimeError: This ``Server`` has no store. With ``name``: it has no
                 ``name_stores``.
+            TypeError: A ``name`` that is not a ``str``.
         """
         if name is None:
             return self._shared_store(key).put(key, body)
+        _check_name(name)
         limits = self._by_name(key)
         store = self._own.get(name)
         empty = store is None or not len(store)
@@ -376,14 +388,20 @@ class Server:
         the value of that name, whose watchers get "no value". For a name with no value it
         changes nothing.
 
+        Returns:
+            The version of the store after the call. With ``name`` it is the version of the
+            store of that name, and 0 for a name that has no store.
+
         Raises:
             ValueError: A bad key. With ``name``: a shared key. Without ``name`` on a
                 ``Server`` with ``name_stores``: a key that is not shared.
             RuntimeError: This ``Server`` has no store. With ``name``: it has no
                 ``name_stores``.
+            TypeError: A ``name`` that is not a ``str``.
         """
         if name is None:
             return self._shared_store(key).remove(key)
+        _check_name(name)
         self._by_name(key)
         store = self._own.get(name)
         if store is None:
@@ -404,7 +422,9 @@ class Server:
 
         Raises:
             RuntimeError: This ``Server`` has no ``name_stores``.
+            TypeError: A ``name`` that is not a ``str``.
         """
+        _check_name(name)
         if self._names is None:
             raise RuntimeError(_NO_NAMES)
         store = self._own.get(name)

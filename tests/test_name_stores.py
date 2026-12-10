@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from typing import Any
 
 import pytest
 
@@ -314,3 +315,45 @@ def test_name_stores_checks_its_limits() -> None:
         NameStores(shared_keys=frozenset({""}))
     with pytest.raises(ValueError, match="max_length"):
         Server(name_stores=NameStores(max_value=2048), config=Config(max_length=1024))
+
+
+@pytest.mark.parametrize("keys", ["motd", b"motd"])
+def test_shared_keys_is_not_one_str_or_bytes(keys: Any) -> None:
+    # frozenset("motd") would be the keys m, o, t and d.
+    with pytest.raises(TypeError, match="shared_keys is a set of keys"):
+        NameStores(shared_keys=keys)
+
+
+@pytest.mark.parametrize("keys", [["motd", 1], [b"motd"], {None}])
+def test_a_shared_key_is_a_str(keys: Any) -> None:
+    with pytest.raises(TypeError, match="a shared key is a str"):
+        NameStores(shared_keys=keys)
+
+
+def test_shared_keys_takes_a_list_or_a_tuple_of_keys() -> None:
+    keys: Any = ["motd", "news"]
+    assert NameStores(shared_keys=keys).shared_keys == frozenset({"motd", "news"})
+    assert NameStores(shared_keys=frozenset({"motd"})).shared_keys == frozenset({"motd"})
+
+
+@pytest.mark.parametrize("name", [b"node-1", 0, ("node-1",)])
+def test_a_name_that_is_not_a_str_is_refused_and_keeps_nothing(name: Any) -> None:
+    server = Server(name_stores=NameStores())
+    server.put("sync", b"1", name="node-1")
+    with pytest.raises(TypeError, match="a name is a str"):
+        server.put("sync", b"2", name=name)
+    with pytest.raises(TypeError, match="a name is a str"):
+        server.remove("sync", name=name)
+    with pytest.raises(TypeError, match="a name is a str"):
+        server.remove_all(name)
+    assert stores(server) == ["node-1"]
+    assert server.names_with_values == ("node-1",)
+
+
+def test_a_name_that_is_not_a_str_is_refused_without_name_stores() -> None:
+    server = Server(store=Store())
+    bad: Any = b"node-1"
+    with pytest.raises(TypeError, match="a name is a str"):
+        server.put("sync", b"1", name=bad)
+    with pytest.raises(TypeError, match="a name is a str"):
+        server.remove_all(bad)
