@@ -36,6 +36,7 @@ extern "C" {
 #define RF_END_BUSY 0x02u
 #define RF_VALUE_NONE 0x01u    /* the key has no value */
 #define RF_VALUE_REFUSED 0x02u /* the watch is over */
+#define RF_VALUE_CURRENT 0x04u /* datagrams only: the watcher has this version, no body */
 
 /* Chunks: see "Large bodies in chunks" below. A peer announces the capability bit only with
  * max_bodies above 0, which is not the default. */
@@ -184,6 +185,62 @@ rf_status rf_frame_decode(const uint8_t *in, size_t len, uint32_t max_length, rf
  * On any status other than RF_OK nothing is written to `out`. */
 rf_status rf_frame_encode(const rf_frame *frame, uint32_t max_length, uint8_t *out, size_t cap,
                           size_t *size);
+
+/* ---- Datagrams ----------------------------------------------------------------------------
+ *
+ * The bytes of `latest` over UDP (docs/wire-format.md, "Datagrams"): 16 bytes of preface, then one
+ * frame of 32 bytes, a key and a body. The functions hold no state: they read no clock and send
+ * nothing. Any status other than RF_OK means that the datagram is dropped, with no reply. */
+
+#define RF_DGRAM_PREFACE_SIZE 16
+#define RF_DGRAM_MAX_SIZE 1200
+/* The most that a key and a body use together. */
+#define RF_DGRAM_MAX_LENGTH (RF_DGRAM_MAX_SIZE - RF_DGRAM_PREFACE_SIZE - RF_HEADER_SIZE)
+
+/* The version of a value: the holder's start, then the count within that start. A later start is
+ * newer, whatever the count. Both 0 means that no value was taken. */
+typedef struct {
+    uint64_t epoch;
+    uint64_t count;
+} rf_version;
+
+typedef struct {
+    uint8_t kind; /* RF_WATCH, RF_VALUE or RF_UNWATCH */
+    uint8_t flags;
+    rf_id id; /* the watch id */
+    /* VALUE: the holder's start. WATCH and UNWATCH: the watcher's session. Never 0. */
+    uint64_t epoch;
+    uint64_t count;  /* VALUE: the count of the version */
+    rf_version have; /* WATCH: the version that the watcher has */
+    rf_bytes key;    /* WATCH only */
+    rf_bytes body;   /* VALUE only: the value */
+} rf_dgram;
+
+/* Reads one datagram. `key` and `body` of `out` point into `in`. `out` is set only on RF_OK.
+ * RF_ERR_LENGTH: shorter than 48 bytes, longer than RF_DGRAM_MAX_SIZE, or `length` is not the
+ * rest of the datagram. RF_ERR_MAGIC, RF_ERR_VERSION, RF_ERR_RESERVED: the preface. RF_ERR_ARGUMENT:
+ * epoch 0, or an argument that the kind does not allow. The other statuses are as for frames. */
+rf_status rf_dgram_decode(const uint8_t *in, size_t len, rf_dgram *out);
+
+/* Writes one datagram to `out`. RF_OK: `size` is the bytes written. RF_ERR_SPACE: `size` is the
+ * bytes needed. RF_ERR_LENGTH: key and body are above RF_DGRAM_MAX_LENGTH. A WATCH has no `body`
+ * and no `count`, a VALUE has no `key`, an UNWATCH has none of the three: any of them is refused,
+ * not ignored. `have` is read for a WATCH only. A datagram that
+ * rf_dgram_decode would refuse is refused with the same status. Nothing is written otherwise. */
+rf_status rf_dgram_encode(const rf_dgram *datagram, uint8_t *out, size_t cap, size_t *size);
+
+typedef enum {
+    RF_TAKE_DROP,    /* not newer: drop it */
+    RF_TAKE_NEW,     /* a newer version: take it and answer with it */
+    RF_TAKE_CURRENT, /* the holder says that the watcher is up to date */
+    RF_TAKE_REFUSED  /* the holder ended the watch */
+} rf_take;
+
+/* What a watcher does with a decoded VALUE (rules N1 and N3). `have` is the version that it took
+ * last. `newest` is the newest start that it read in any datagram of the watch, taken or not: the
+ * caller raises it to `value->epoch` after each call. A VALUE with an older start is dropped. A
+ * refused VALUE has count 0: only its start is compared. */
+rf_take rf_dgram_take(rf_version have, uint64_t newest, const rf_dgram *value);
 
 /* ---- One remote party ------------------------------------------------------------------
  *

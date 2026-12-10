@@ -69,6 +69,7 @@ cache-keys = [
     { file = "hatch_build.py" },
     { file = "core/include/*.h" },
     { file = "core/src/*.c" },
+    { file = "core/src/*.h" },
 ]
 
 [dependency-groups]

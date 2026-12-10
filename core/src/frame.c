@@ -1,12 +1,10 @@
-#include "rulfo.h"
+#include "frame_internal.h"
 
-#include <stdbool.h>
 #include <string.h>
 
 static const uint8_t magic[4] = {'R', 'U', 'L', 'F'};
 
-/* Every integer on the wire is little-endian, on every host. */
-static uint64_t load_le(const uint8_t *in, size_t width) {
+uint64_t rf_load_le(const uint8_t *in, size_t width) {
     uint64_t value = 0;
     for (size_t i = width; i > 0; i--) {
         value = (value << 8) | in[i - 1];
@@ -14,7 +12,7 @@ static uint64_t load_le(const uint8_t *in, size_t width) {
     return value;
 }
 
-static void store_le(uint8_t *out, uint64_t value, size_t width) {
+void rf_store_le(uint8_t *out, uint64_t value, size_t width) {
     for (size_t i = 0; i < width; i++) {
         out[i] = (uint8_t)(value >> (8 * i));
     }
@@ -24,9 +22,7 @@ static bool between(uint8_t byte, uint8_t low, uint8_t high) {
     return byte >= low && byte <= high;
 }
 
-/* The well-formed byte sequences of RFC 3629: no overlong form, no surrogate, no code point
- * above U+10FFFF. */
-static bool is_utf8(const uint8_t *s, size_t len) {
+bool rf_is_utf8(const uint8_t *s, size_t len) {
     size_t i = 0;
     while (i < len) {
         uint8_t first = s[i];
@@ -210,7 +206,7 @@ void rf_preface_encode(uint16_t capabilities, uint8_t out[RF_PREFACE_SIZE]) {
     memcpy(out, magic, sizeof magic);
     out[4] = RF_VERSION;
     out[5] = 0;
-    store_le(out + 6, capabilities, 2);
+    rf_store_le(out + 6, capabilities, 2);
 }
 
 rf_status rf_preface_decode(const uint8_t *in, size_t len, uint16_t *capabilities) {
@@ -226,8 +222,32 @@ rf_status rf_preface_decode(const uint8_t *in, size_t len, uint16_t *capabilitie
     if (in[5] != 0) {
         return RF_ERR_RESERVED;
     }
-    *capabilities = (uint16_t)load_le(in + 6, 2);
+    *capabilities = (uint16_t)rf_load_le(in + 6, 2);
     return RF_OK;
+}
+
+rf_status rf_header_read(const uint8_t in[RF_HEADER_SIZE], rf_header *header) {
+    uint32_t length = (uint32_t)rf_load_le(in, 4);
+    size_t key_len = (size_t)rf_load_le(in + 6, 2);
+    if (key_len > length) {
+        return RF_ERR_KEY_LENGTH;
+    }
+    header->kind = in[4];
+    header->flags = in[5];
+    memcpy(header->id.bytes, in + 8, sizeof header->id.bytes);
+    header->argument = rf_load_le(in + 24, 8);
+    header->key_len = key_len;
+    header->body_len = length - key_len;
+    return RF_OK;
+}
+
+void rf_header_write(const rf_header *header, uint8_t out[RF_HEADER_SIZE]) {
+    rf_store_le(out, header->key_len + header->body_len, 4);
+    out[4] = header->kind;
+    out[5] = header->flags;
+    rf_store_le(out + 6, header->key_len, 2);
+    memcpy(out + 8, header->id.bytes, sizeof header->id.bytes);
+    rf_store_le(out + 24, header->argument, 8);
 }
 
 rf_status rf_header_decode(const uint8_t *in, size_t len, uint32_t max_length,
@@ -235,7 +255,7 @@ rf_status rf_header_decode(const uint8_t *in, size_t len, uint32_t max_length,
     if (len < 4) {
         return RF_NEED_MORE;
     }
-    uint32_t length = (uint32_t)load_le(in, 4);
+    uint32_t length = (uint32_t)rf_load_le(in, 4);
     if (length > max_length) {
         return RF_ERR_LENGTH;
     }
@@ -248,17 +268,12 @@ rf_status rf_header_decode(const uint8_t *in, size_t len, uint32_t max_length,
         return RF_NEED_MORE;
     }
 
-    size_t key_len = (size_t)load_le(in + 6, 2);
-    if (key_len > length) {
-        return RF_ERR_KEY_LENGTH;
+    rf_header read;
+    rf_status status = rf_header_read(in, &read);
+    if (status != RF_OK) {
+        return status;
     }
-    rf_header read = {.kind = in[4],
-                      .flags = in[5],
-                      .argument = load_le(in + 24, 8),
-                      .key_len = key_len,
-                      .body_len = length - key_len};
-    memcpy(read.id.bytes, in + 8, sizeof read.id.bytes);
-    rf_status status = check_header(&read);
+    status = check_header(&read);
     if (status != RF_OK) {
         return status;
     }
@@ -282,17 +297,12 @@ rf_status rf_header_encode(const rf_header *header, uint32_t max_length,
     if (status != RF_OK) {
         return status;
     }
-    store_le(out, key_len + body_len, 4);
-    out[4] = header->kind;
-    out[5] = header->flags;
-    store_le(out + 6, key_len, 2);
-    memcpy(out + 8, header->id.bytes, sizeof header->id.bytes);
-    store_le(out + 24, header->argument, 8);
+    rf_header_write(header, out);
     return RF_OK;
 }
 
 rf_status rf_key_check(rf_bytes key) {
-    return is_utf8(key.ptr, key.len) ? RF_OK : RF_ERR_KEY;
+    return rf_is_utf8(key.ptr, key.len) ? RF_OK : RF_ERR_KEY;
 }
 
 rf_status rf_frame_decode(const uint8_t *in, size_t len, uint32_t max_length, rf_frame *frame,
@@ -307,7 +317,7 @@ rf_status rf_frame_decode(const uint8_t *in, size_t len, uint32_t max_length, rf
     }
     const uint8_t *key = in + RF_HEADER_SIZE;
     /* Before the wait for the body: a bad key must not make the caller buffer a long frame. */
-    if (len - RF_HEADER_SIZE >= header.key_len && !is_utf8(key, header.key_len)) {
+    if (len - RF_HEADER_SIZE >= header.key_len && !rf_is_utf8(key, header.key_len)) {
         return RF_ERR_KEY;
     }
 

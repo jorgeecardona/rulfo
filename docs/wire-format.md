@@ -4,7 +4,8 @@ This page defines the bytes two rulfo peers exchange. Version 1. It covers the `
 operation and the PING of the link check (see [Operations](operations.md)). The frames of
 [`latest`](#latest), of [large bodies in chunks](#chunks) and of
 [bodies of unknown length](#bodies-of-unknown-length) have sections of their own. The
-[datagrams](#datagrams) of `latest` over UDP are designed here and not built.
+[datagrams](#datagrams) of `latest` over UDP are read and written by the C core. No program sends
+them yet.
 
 ## Transport
 
@@ -261,8 +262,10 @@ Protocol errors, added:
 
 ## Datagrams
 
-!!! warning "Not built"
-    The bytes are fixed here before the code. No program can send them yet.
+!!! warning "Codec only"
+    The C core reads and writes these bytes (`rf_dgram_decode`, `rf_dgram_encode`,
+    `rf_dgram_take`). No program can send them yet: the watch table, the timers and the sockets
+    are not built.
 
 This section has the bytes of [`latest`](designs.md#network) over UDP. A datagram is not a stream:
 it can be lost, repeated and reordered, and nothing opens or closes a connection. Requests,
@@ -296,13 +299,14 @@ body of WATCH and capability bit 2 do not apply. These do:
 | Kind | Sender | Argument | Flags | Body |
 |---|---|---|---|---|
 | WATCH | watcher | `0` | none | 16 bytes: the start and then the count of the version the watcher has, 8 bytes each. Both `0` before any VALUE |
-| VALUE | holder | the count within the holder's start | bit 0: the key has no value. bit 1: refused, the watch is over, argument `0`. bit 2: current, the watcher has this version, no body | the value |
+| VALUE | holder | the count within the holder's start | none, or exactly one of: bit 0, the key has no value. bit 1, refused, the watch is over, argument `0`. bit 2, current, the watcher has this version | the value, empty with any flag |
 | UNWATCH | watcher | `0` | none | none |
 
 The version of a value is the pair of the epoch and the argument of its VALUE. A later epoch is
 newer, whatever the argument (rule N3). "Higher" always means the pair. A key with no value has the
-version of its start and the count `0`: the watcher takes it and answers with it. A VALUE with
-bit 2 has no key.
+version of its start and the count `0`: the watcher takes it and answers with it. A later change
+of the key to no value (bit 0) has a higher count, like any other change. A VALUE has no key, as on
+a stream: the watch id says which key it is for. Only WATCH has a key.
 
 The id of the three is the watch id: 16 bytes from a cryptographic random generator, chosen by
 the watcher for each watch when it begins it. A watcher that restarts chooses a new id. A WATCH

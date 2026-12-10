@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The C core reads and writes the datagrams of `latest` over UDP and says whether a watcher takes
+  a VALUE. Nothing sends them yet.
+
 ## [0.1.45] - 2026-12-09
 
 ### Added
