@@ -253,9 +253,16 @@ Rules:
     marks it as not live and does not send the watch again, on this connection or on a later one.
 14. A watcher ends a watch with UNWATCH, when it sent the WATCH on this connection. Otherwise it
     sends nothing. After the end it drops every VALUE of that id.
+15. A holder can keep a store for each name. For a WATCH it then reads the store of the name of
+    the connection, and no other one. The key of a WATCH selects a value inside that store, so
+    no key reaches the store of another name. Such a holder can also name keys that every name
+    reads from one shared store. A key is shared or by name for as long as the holder runs.
 
 Rules 8 and 9 say the same thing on the two sides. A watcher is safe with a holder that breaks
 rule 8, and a holder that keeps rule 8 is safe for a watcher that breaks rule 9.
+
+Rule 15 adds no frame and no bit. A watcher cannot tell which store answered. In Python it is
+`Server(name_stores=...)`: see [A value for one name](server.md#a-value-for-one-name).
 
 Limits:
 
@@ -280,6 +287,8 @@ Limits:
   0.1.21 and older. The watch stays open and is never live on that connection. `Watch.get`
   raises `CallError`.
 - Nobody tells the program who watches. There is no "last watcher left" event.
+- The holder knows the name of a connection from its program (rule 15). rulfo does not check a
+  name. A program that passes a wrong name gives the values of that name away.
 
 ## work
 

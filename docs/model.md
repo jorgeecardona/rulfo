@@ -273,6 +273,10 @@ uv run pytest -q tests/test_latest_model.py
 The model has one holder with one key, and 1 or 2 watchers. Each watcher has one watch and one
 connection to the holder.
 
+For rule 15 the model has two names. Each watcher is a name, the holder has a store for each
+one, and it puts the value of name N under key N. Watcher 0 can watch key 1, the key of the
+other name.
+
 The transport takes a frame at once and gives the frames in the order they were sent. Toward a
 watcher it takes 1 or 2 frames (the room), then the holder waits. One action reads one frame.
 
@@ -294,6 +298,7 @@ process, it is the restart.
 | Nothing after the close | No VALUE reaches the program after it closed the watch. | dropping a VALUE of a closed watch (14) |
 | No protocol error | No side reads a frame that [Wire format](wire-format.md#latest) makes a protocol error. | checking the values bit (3), not reading an old connection, on the holder (10) |
 | The wire is limited | At most the room of the connection waits for one watcher. | one mark for each watch instead of one frame for each change (6, 7) |
+| Reads its own store | With a store for each name, every VALUE toward a name is read from the store of that name: a value, "no value" and its version. | reading the store of the name of the connection (15) |
 
 "The wire is limited" repeats the condition of rule 7: the holder sends only when there is room.
 It finds only a holder that makes a frame for each change.
@@ -312,6 +317,14 @@ Three more checks:
   fails when the holder serves the watchers in turn and waits for each (rule 7).
 - With a watcher that does not read and no room, the design still makes every change. A `put`
   that waits for room cannot (rule 7).
+- With two names, each one gets the newest value of its own store. This also holds for name 1
+  while watcher 0 watches key 1.
+
+The broken holder of rule 15 has one store for all names, and the key of the WATCH selects the
+value. That is a `Server` without `name_stores` whose keys contain the names. The model then
+gives watcher 0 a value that was put for name 1, and a put for name 1 marks the watch of
+watcher 0. With rule 15, neither state can be reached: watcher 0 gets "no value" from its own
+store, also after a restart of the holder.
 
 The holder can remove the mark before it waits for room, and read the store when it sends. The
 model has this order too, and it loses no change, also when the connection ends in between.
@@ -374,8 +387,8 @@ Where the code differs from the model, by design:
 - The store of the model has one key. A key with no value has the highest version of the store,
   which is the version of the model's key.
 
-It does not replay the actions of the broken variants, bytes cut inside a frame, more than one
-key, or more than one watch on a connection. `tests/test_peer_state_latest.py` and
+It does not replay the actions of the broken variants, the stores by name of rule 15, bytes cut
+inside a frame, more than one key, or more than one watch on a connection. `tests/test_peer_state_latest.py` and
 `tests/test_store.py` cover the last three, the limits, a side that is holder and watcher, and a
 peer without the values bit.
 
@@ -383,6 +396,11 @@ peer without the values bit.
 
 - More than one key, and more than one watch of a watcher. So it does not check that a VALUE goes
   to the right watch, or that versions are for the whole store.
+- Shared keys next to the stores by name, and more than two names. `tests/test_name_stores.py`
+  tests them on a `Server`.
+- That the name of a connection is the right one. The model gives each watcher its name. In the
+  code the program passes it to `Server.serve`.
+- Time. A put for one name takes time on the event loop that all names share.
 - A side that is holder and watcher at once. The two directions share the room, which the model
   has as frames of another operation.
 - A holder that learns later than the watcher that the connection ended, and a time with no
