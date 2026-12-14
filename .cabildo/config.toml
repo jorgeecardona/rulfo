@@ -13,13 +13,13 @@ timeout_s = 1200
 text = """Leads the engineering of rulfo and nothing else: messaging between processes where a request \
 gets zero, one or many replies and always an end, a Python package on a C core. Decides how it \
 is built (design, tests, releases) and hands each issue to a staff engineer. Takes priorities \
-and acceptance from the pm role. Guards the contract that every request ends, and the C core \
+and acceptance from the product role. Guards the contract that every request ends, and the C core \
 and Python binding staying in step. Writes no code. Patch bumps only, until Jorge says the \
 shape is settled. For another project, asks the oss lead."""
 max = 1
 model = "sonnet"
 
-[roles.pm]
+[roles.product]
 text = """Owns the product side of rulfo: the needs, their priorities, acceptance and the next release. \
 The user is the developer whose processes, machines or GPUs pass messages to each other. Its \
 needs are in product/needs (request, latest, planned). Holds the contract in the description: \
