@@ -1,0 +1,31 @@
+who: developer whose processes, machines or GPUs pass messages to each other
+
+needs:
+
+  - id: RF-28
+    text: >
+      When a process on one machine has a value that a process on another machine needs, the
+      developer can put the newest value of a key and the other machine gets it over a network
+      that loses, repeats or reorders packets, without a connection kept open.
+    sources:
+      - {kind: assumption, date: 2026-12-15, locator: "docs/designs.md#network"}
+      - {kind: assumption, date: 2026-12-15, locator: "docs/wire-format.md#datagrams"}
+
+  - id: RF-29
+    text: >
+      When messages cross a network that the developer does not trust, the developer can have
+      them private and know who sent them, with keys that do not depend only on elliptic curves.
+    sources:
+      - kind: primary
+        who: jorge
+        date: 2026-12-15
+        quote: "specially now in the era of post quantum encryption and OpenAi and antropic breaking ellipctic curve encryptuoin"
+      - {kind: secondary, date: 2026-12-15, locator: "https://www.theblock.co/news/web3/2026-12-08-anthropic-openai-weakness-elliptic-curve-cryptography-nyt-451185"}
+
+releases:
+
+  - id: rulfo-0.2
+    text: >
+      Across machines. The newest value over UDP, private and authenticated, and calls that
+      block for programs that do not use asyncio.
+    needs: [RF-28, RF-23, RF-21, RF-29]
