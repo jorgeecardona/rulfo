@@ -21,6 +21,8 @@ needs:
         date: 2026-12-15
         quote: "specially now in the era of post quantum encryption and OpenAi and antropic breaking ellipctic curve encryptuoin"
       - {kind: secondary, date: 2026-12-15, locator: "https://www.theblock.co/news/web3/2026-12-08-anthropic-openai-weakness-elliptic-curve-cryptography-nyt-451185"}
+      - {kind: secondary, date: 2026-12-15, locator: "https://postquantum.com/security-pqc/nsa-post-quantum-advisory/"}
+      - {kind: secondary, date: 2026-12-15, locator: "https://postquantum.com/security-pqc/256-bit-elliptic-curves-broken/"}
 
 releases:
 

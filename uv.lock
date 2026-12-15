@@ -1076,14 +1076,14 @@ wheels = [
 
 [[package]]
 name = "prodc"
-version = "0.11.4"
+version = "0.11.14"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pyyaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/38/83/0b5c292cdd253c449d491dad3164c99ed58415ca25e54740ce06b612d335/prodc-0.11.4.tar.gz", hash = "sha256:ddee9874e9f0a58c72ee144cfaf61bc2921d72e3ef1ccab9dbd9321eb0dd3d49", size = 326376, upload-time = "2026-11-21T11:05:18.412Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7e/dd/f3add69a0e8496ce9124cb272e9e178fd8abc6212862a78ade1e1b58675a/prodc-0.11.14.tar.gz", hash = "sha256:98a738a7d253438bd94bd330b2a8536f3740dd15974203ade7f594ec6c37fb6f", size = 336671, upload-time = "2026-12-08T17:42:44.014Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/29/b4/9e7af2a660693edd6dd44b02152389cf64c10521f9a19e73d7adc268a90c/prodc-0.11.4-py3-none-any.whl", hash = "sha256:a025c85eb71f4a323fa985cf2df3d52db03d240855db98c56b47c256b683ee8a", size = 222864, upload-time = "2026-11-21T11:05:17.297Z" },
+    { url = "https://files.pythonhosted.org/packages/cb/cf/ff5b63f15eec3db08d22bacebd4de5bb51e1ca9fcc37550ba050db9c12b3/prodc-0.11.14-py3-none-any.whl", hash = "sha256:6076e37643094a4e31b83bc55769b15d5fc34dfb867936d877f568299d3cfe4e", size = 228069, upload-time = "2026-12-08T17:42:42.783Z" },
 ]
 
 [[package]]
