@@ -6,7 +6,6 @@ needs:
     text: >
       When the developer sends a request, they can learn from one of four outcomes whether it
       ran, did not run, or that this is unknown.
-    must: true
     sources:
       - {kind: secondary, date: 2026-11-27, locator: "README.md#outcomes"}
     proofs:
@@ -17,7 +16,6 @@ needs:
     text: >
       When the developer answers a request, they can send zero, one or many replies that arrive
       in order.
-    must: true
     sources:
       - {kind: secondary, date: 2026-11-27, locator: "README.md#key-features"}
     proofs:
@@ -28,7 +26,6 @@ needs:
     text: >
       When the connection drops during a request, the developer can connect again and the request
       runs once while the other process lives.
-    must: true
     sources:
       - {kind: secondary, date: 2026-11-27, locator: "README.md#why-rulfo"}
     proofs:
@@ -39,7 +36,6 @@ needs:
     text: >
       When the deadline of a request passes, the developer can get an outcome, and the handler on the
       other side is cancelled.
-    must: true
     sources:
       - {kind: secondary, date: 2026-11-27, locator: "README.md#key-features"}
     proofs:
@@ -49,7 +45,6 @@ needs:
     text: >
       When a replier is at its limit, the developer can get busy and know that the request did not
       run.
-    must: true
     sources:
       - {kind: secondary, date: 2026-11-27, locator: "README.md#key-features"}
     proofs:
@@ -59,7 +54,6 @@ needs:
     text: >
       When the developer starts from the README quickstart, they can run it as written and see
       the output it shows.
-    must: true
     sources:
       - {kind: secondary, date: 2026-11-27, locator: "README.md#quickstart"}
     proofs:
