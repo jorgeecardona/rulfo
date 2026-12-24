@@ -9,8 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The C core reads and writes the datagrams of `latest` over UDP and says whether a watcher takes
-  a VALUE. Nothing sends them yet.
+- `latest` over UDP: `udp_hold(address, store)` serves the values of a `Store` and
+  `udp_watch(address, key)` gets the newest one, with no open connection. A value is at most
+  1152 bytes. The datagrams are not encrypted and not authenticated.
+- `LatestState` is the same without I/O and without a clock.
 - `Server(name_stores=rulfo.NameStores())` holds a value for one name:
   `server.put(key, body, name=...)`. A name reads only its own values.
   `server.remove(key, name=...)` removes one value, `server.remove_all(name)` removes every

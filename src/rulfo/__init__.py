@@ -43,8 +43,9 @@ from rulfo._types import (
     WatchReceived,
     WatchState,
 )
+from rulfo._udp import UdpHolder, UdpWatch, udp_hold, udp_watch
 
-__version__ = "0.1.51"  # the single source of truth; pyproject reads it via [tool.hatch.version]
+__version__ = "0.1.52"  # the single source of truth; pyproject reads it via [tool.hatch.version]
 
 __all__ = [
     "Body",
@@ -92,6 +93,8 @@ __all__ = [
     "StreamStalled",
     "StreamTransport",
     "Transport",
+    "UdpHolder",
+    "UdpWatch",
     "Value",
     "ValueReceived",
     "Watch",
@@ -100,4 +103,6 @@ __all__ = [
     "WatchReceived",
     "WatchState",
     "request_quorum",
+    "udp_hold",
+    "udp_watch",
 ]

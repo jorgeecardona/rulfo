@@ -569,7 +569,7 @@ class NetworkRun:
         return (self.starts[epoch], count)
 
     def _sent_by_holder(self) -> list[Datagram]:
-        sent = []
+        sent: list[Datagram] = []
         for data, address in self.holder.datagrams_to_send():
             assert address == WATCHER
             datagram = _decode(data)

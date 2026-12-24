@@ -26,7 +26,7 @@ from rulfo import (
     StreamStalled,
     Transport,
 )
-from rulfo._peer import _boot_clock  # pyright: ignore[reportPrivateUsage]
+from rulfo._peer import boot_clock  # pyright: ignore[reportPrivateUsage]
 from rulfo.testing import memory_pair
 from test_peer_asyncio import Gate, run, until, wired
 from test_server import clock
@@ -181,7 +181,7 @@ def test_a_call_cancelled_without_a_connection_stops_the_handler_later(copy: boo
                 wire.client.request_copy(
                     os.urandom(16),
                     "gate",
-                    deadline_ms=_boot_clock() + LONG * 1000,
+                    deadline_ms=boot_clock() + LONG * 1000,
                     sent_before=False,
                     stop=True,
                 )
@@ -525,7 +525,7 @@ def test_a_cancelled_copy_with_stop_cancels_its_handler(sent_before: bool) -> No
                 wire.client.request_copy(
                     os.urandom(16),
                     "gate",
-                    deadline_ms=_boot_clock() + LONG * 1000,
+                    deadline_ms=boot_clock() + LONG * 1000,
                     sent_before=sent_before,
                     stop=True,
                 )

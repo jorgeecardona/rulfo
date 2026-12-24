@@ -86,7 +86,7 @@ def timeout_ms(timeout: float) -> int:
     return max(1, round(timeout * 1000))
 
 
-def _boot_clock() -> int:
+def boot_clock() -> int:
     """Milliseconds that never go back and count the time the machine is suspended."""
     if sys.platform == "darwin":  # on macOS this one goes on while the machine sleeps
         clock = time.CLOCK_MONOTONIC_RAW
@@ -526,7 +526,7 @@ class Peer:
         self._watches: dict[bytes, _Watching] = {}
         self.config = self._state.config
         self._handlers = dict(handlers or {})
-        self._clock = clock or _boot_clock
+        self._clock = clock or boot_clock
         self._link: _Link | None = None
         self._replace = asyncio.Lock()
         self._changed = asyncio.Event()  # set, and replaced, when a waiting call must look again
