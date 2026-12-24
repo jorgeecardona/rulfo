@@ -1512,9 +1512,7 @@ class LatestState:
         """The holder's start. It can rise when a watcher names a higher one (rule N6)."""
         return self._start
 
-    def watch(
-        self, watch_id: bytes, key: str, address: Address, now: int, *, session: int
-    ) -> None:
+    def watch(self, watch_id: bytes, key: str, address: Address, now: int, *, session: int) -> None:
         """Starts a watch of ``key`` at ``address`` and queues its first WATCH.
 
         Args:

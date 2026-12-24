@@ -26,6 +26,12 @@ Not replayed, because one clock and one ``PeerState`` per replier cannot produce
   is forgotten, and after it no copy is read;
 - a first send without a connection (``may_start_unconnected``): ``PeerState.request`` raises,
   and ``Peer`` turns that into ``unroutable``.
+
+``LatestState`` replays runs of ``models/network.py`` at the end of this file. Each datagram that
+it sends is kept under the message of the model that it is, and a delivery of the model is
+replayed only for a message that the code sent: a datagram that was never sent is a lost one.
+Where the model allows a send that the design makes certain (a resend, a repeated WATCH, a VALUE
+after a change), the code must make it.
 """
 
 from __future__ import annotations
@@ -33,21 +39,29 @@ from __future__ import annotations
 import random
 from collections import deque
 from dataclasses import dataclass, field
+from typing import cast
 
 import pytest
 
 from links import frames
+from network import Rules as NetworkRules
+from network import World as NetworkWorld
+from network import network_model
 from request_reply import Replier, Rules, Stop, World, request_model
 from rulfo import (
     Config,
     Ended,
     Event,
+    LatestState,
     PeerState,
     Ready,
     ReplyReceived,
     RequestReceived,
     StopReceived,
+    Store,
+    ValueReceived,
 )
+from rulfo._core import ffi, lib
 
 DEADLINE = 1000
 KEEP = 60000
@@ -485,3 +499,295 @@ def test_peer_state_replays_the_model(rules: Rules, always: set[str]) -> None:
         _walk(rules, seed, seen)
     assert seen >= always, always - seen
     assert not {"busy after a takeover", "unroutable after a takeover"} & seen
+
+
+HOLDER = ("holder",)
+WATCHER = ("watcher",)
+WATCH_ID = bytes(range(16))
+CLOCK = 1_000_000  # the start of the holder's first run, microseconds
+NETWORK_WALKS = 1500
+NETWORK_STEPS = 60
+# No watch is forgotten and no value stops being live during a walk: the model has no time.
+QUIET = Config(silence=1_000_000)
+
+
+@dataclass(frozen=True)
+class Datagram:
+    """The fields of one datagram that the test compares."""
+
+    kind: int
+    flags: int
+    epoch: int
+    count: int
+    have: tuple[int, int]
+    body: bytes
+
+
+def _decode(data: bytes) -> Datagram:
+    made = ffi.new("rf_dgram *")
+    source = ffi.from_buffer("uint8_t[]", data)
+    assert lib.rf_dgram_decode(source, len(data), made) == lib.RF_OK
+    body = bytes(ffi.buffer(made.body.ptr, made.body.len)) if made.body.len else b""
+    return Datagram(
+        made.kind,
+        made.flags,
+        made.epoch,
+        made.count,
+        (made.have.epoch, made.have.count),
+        body,
+    )
+
+
+class NetworkRun:
+    """One holder and one watcher, driven by the actions of the network model."""
+
+    def __init__(self, seen: set[str]) -> None:
+        self.seen = seen
+        self.now = 0
+        self.starts: dict[int, int] = {0: 0}  # a start of the code to the start of the model
+        self.values: dict[object, bytes] = {}  # holder to watcher, by the message of the model
+        self.answers: dict[object, bytes] = {}
+        self.restarts = 0
+        self.session = 0
+        self._new_holder(CLOCK, 0)
+        self._new_watcher()
+
+    def _new_holder(self, clock: int, model_start: int) -> None:
+        self.store = Store(max_value=1152)
+        self.holder = LatestState(clock, QUIET, store=self.store)
+        self.starts[clock] = model_start
+        self.known = False  # the holder has the watch
+        self.proved = False  # a WATCH named the current start
+        self.resends = 0
+
+    def _new_watcher(self) -> None:
+        self.watcher = LatestState(CLOCK, QUIET)
+        self.watcher.watch(WATCH_ID, "k", HOLDER, self.now, session=self.session + 1)
+        self.watcher.datagrams_to_send()  # lost: the model sends it with ``refresh``
+
+    def _version(self, epoch: int, count: int) -> tuple[int, int]:
+        return (self.starts[epoch], count)
+
+    def _sent_by_holder(self) -> list[Datagram]:
+        sent = []
+        for data, address in self.holder.datagrams_to_send():
+            assert address == WATCHER
+            datagram = _decode(data)
+            assert datagram.kind == lib.RF_VALUE
+            if datagram.flags != lib.RF_VALUE_CURRENT:
+                version = self._version(datagram.epoch, datagram.count)
+                body = b"" if datagram.flags else f"{version[0]}-{version[1]}".encode()
+                assert datagram.body == body
+                self.values[version] = data
+            sent.append(datagram)
+        return sent
+
+    def _sent_by_watcher(self) -> tuple[int, tuple[int, int]]:
+        """The one WATCH that the watcher sent, as the answer of the model."""
+        sent = self.watcher.datagrams_to_send()
+        assert len(sent) == 1, sent
+        data, address = sent[0]
+        assert address == HOLDER
+        datagram = _decode(data)
+        assert datagram.kind == lib.RF_WATCH
+        have = (0, 0) if datagram.have == (0, 0) else self._version(*datagram.have)
+        answer = (datagram.epoch - 1, have)
+        self.answers[answer] = data
+        return answer
+
+    def _later(self, state: LatestState) -> None:
+        """Lets time pass to the next thing that ``state`` does by itself, within 1 s."""
+        due = state.next_time()
+        assert due is not None
+        assert due <= self.now + 1000, "nothing is sent again"
+        self.now = max(self.now, due)
+        state.poll(self.now)
+
+    def can(self, name: str, s: NetworkWorld, message: object) -> bool:
+        """Whether the code can do the action: it has the datagram, or is bound to send one."""
+        if name.startswith("value:deliver"):
+            return message in self.values
+        if name.startswith("answer:deliver"):
+            return message in self.answers
+        if name == "resend":
+            return self.proved and self.resends < 8
+        return True
+
+    def apply(self, name: str, before: NetworkWorld, after: NetworkWorld, message: object) -> None:
+        if name == "change":
+            self.store.put("k", f"{after.start}-{after.count}".encode())
+            self.holder.poll(self.now)
+            sent = self._sent_by_holder()
+            assert len(sent) == (1 if self.known else 0)
+            self.resends = 0
+        elif name == "restart":
+            self.restarts += 1
+            self._new_holder(CLOCK + 1000 * self.restarts, after.start)
+            self.seen.add("a restart of the holder")
+        elif name == "watcher_restart":
+            self.session = after.session
+            self._new_watcher()
+            self.seen.add("a restart of the watcher")
+        elif name == "refresh":
+            self._later(self.watcher)
+            assert self._sent_by_watcher() == (after.session, after.got)
+        elif name == "resend":
+            self._later(self.holder)
+            sent = self._sent_by_holder()
+            assert [(d.flags != lib.RF_VALUE_CURRENT) for d in sent] == [True]
+            assert self._version(sent[0].epoch, sent[0].count) == (after.start, after.count)
+            self.resends += 1
+            self.seen.add("a resend")
+        elif name.startswith("value:deliver"):
+            self._deliver_value(before, after, message)
+        elif name.startswith("answer:deliver"):
+            self._deliver_answer(before, after, message)
+
+    def _deliver_value(self, before: NetworkWorld, after: NetworkWorld, message: object) -> None:
+        events = self.watcher.receive(self.values[message], HOLDER, self.now)
+        assert self._sent_by_watcher() == (after.session, after.got)
+        if after.got == before.got:
+            # The same for the first "no value": the code takes it, the model has it already.
+            if after.got == (0, 0):
+                assert all(isinstance(e, ValueReceived) and e.value.body is None for e in events)
+                return
+            assert events == []
+            self.seen.add("a value that is not taken")
+            return
+        [event] = events
+        assert isinstance(event, ValueReceived)
+        start, count = after.got
+        assert event.value.version == count
+        assert event.value.body == (f"{start}-{count}".encode() if count else None)
+
+    def _deliver_answer(self, before: NetworkWorld, after: NetworkWorld, message: object) -> None:
+        session = cast("tuple[int, tuple[int, int]]", message)[0]
+        self.holder.receive(self.answers[message], WATCHER, self.now)
+        sent = self._sent_by_holder()
+        if before.wsession is not None and session < before.wsession:
+            assert sent == []
+            self.seen.add("an old answer that is dropped")
+            return
+        self.known = True
+        # The code's version: the model has one for "nothing" and for start 0 without a change.
+        self.proved = self.proved or _decode(self.answers[message]).have[0] == self.holder.start
+        self.resends = 0
+        newest = (after.start, after.count)
+        assert after.answered is not None
+        [datagram] = sent
+        assert self._version(datagram.epoch, datagram.count) == newest
+        current = datagram.flags == lib.RF_VALUE_CURRENT
+        # Before the first change of the first run the model has one version for "nothing" and
+        # for "no value of start 0". The code has two, so either answer is right there.
+        if newest != (0, 0):
+            assert current == (after.answered >= newest)
+        if current:
+            self.seen.add("a current value")
+            if self.watcher.watch_state(WATCH_ID) is not None and after.got == newest:
+                # It changes nothing: the watcher has this version.
+                data = self.holder_current(datagram)
+                assert self.watcher.receive(data, HOLDER, self.now) == []
+                assert self.watcher.datagrams_to_send() == []
+
+    def holder_current(self, datagram: Datagram) -> bytes:
+        made = ffi.new(
+            "rf_dgram *",
+            {
+                "kind": lib.RF_VALUE,
+                "flags": datagram.flags,
+                "id": {"bytes": WATCH_ID},
+                "epoch": datagram.epoch,
+                "count": datagram.count,
+            },
+        )
+        out = ffi.new("uint8_t[]", lib.RF_DGRAM_MAX_SIZE)
+        size = ffi.new("size_t *")
+        assert lib.rf_dgram_encode(made, out, lib.RF_DGRAM_MAX_SIZE, size) == lib.RF_OK
+        return bytes(ffi.buffer(out, size[0]))
+
+
+def _message(name: str, state: NetworkWorld) -> object:
+    """The message of a delivery: the name of the action ends with it."""
+    for kind, messages in (("value", state.values), ("answer", state.answers)):
+        for message in messages:
+            if name == f"{kind}:deliver:{message!r}":
+                return message
+    return None
+
+
+def _network_walk(rules: NetworkRules, seed: int, seen: set[str]) -> None:
+    choose = random.Random(seed)  # noqa: S311
+    model = network_model(rules)
+    assert isinstance(model.init, NetworkWorld)
+    state: NetworkWorld = model.init
+    run = NetworkRun(seen)
+    trace: list[str] = []
+    for _ in range(NETWORK_STEPS):
+        enabled = [(a, _message(a.name, state)) for a in model.actions if a.enabled(state)]
+        enabled = [(a, m) for a, m in enabled if run.can(a.name, state, m)]
+        if not enabled:
+            return
+        rare = ("restart", "watcher_restart")
+        weights = [0.15 if a.name in rare or ":drop" in a.name else 1.0 for a, _ in enabled]
+        action, message = choose.choices(enabled, weights)[0]
+        after = action.apply(state)
+        trace.append(action.name)
+        try:
+            run.apply(action.name, state, after, message)
+        except AssertionError as error:
+            msg = f"seed {seed}, actions {trace}"
+            raise AssertionError(msg) from error
+        state = after
+
+
+@pytest.mark.parametrize(
+    "rules",
+    [
+        NetworkRules(),
+        NetworkRules(versions=2, restarts=2),
+        NetworkRules(versions=3, watcher_restarts=2),
+    ],
+    ids=["one-version", "two-holder-restarts", "two-watcher-restarts"],
+)
+def test_latest_state_replays_the_network_model(rules: NetworkRules) -> None:
+    seen: set[str] = set()
+    for seed in range(NETWORK_WALKS):
+        _network_walk(rules, seed, seen)
+    always = {
+        "a restart of the holder",
+        "a restart of the watcher",
+        "a resend",
+        "a current value",
+        "a value that is not taken",
+        "an old answer that is dropped",
+    }
+    assert seen >= always, always - seen
+
+
+def test_a_holder_whose_clock_went_back_passes_the_start_of_the_watcher() -> None:
+    """Rule N6: the holder takes a higher start than the one that a WATCH names."""
+    watcher = LatestState(CLOCK, QUIET)
+    store = Store(max_value=1152)
+    holder = LatestState(CLOCK, QUIET, store=store)
+    store.put("k", b"old")
+    watcher.watch(WATCH_ID, "k", HOLDER, 0, session=1)
+
+    def exchange() -> list[Event]:
+        events: list[Event] = []
+        for _ in range(10):
+            asks = watcher.datagrams_to_send()
+            for data, _ in asks:
+                holder.receive(data, WATCHER, 0)
+            for data, _ in holder.datagrams_to_send():
+                events += watcher.receive(data, HOLDER, 0)
+        return events
+
+    exchange()
+    store = Store(max_value=1152)
+    holder = LatestState(CLOCK - 500, QUIET, store=store)
+    store.put("k", b"new")
+    watcher.poll(1000)
+    [event] = exchange()
+    assert isinstance(event, ValueReceived)
+    assert event.value.body == b"new"
+    assert holder.start == CLOCK + 1
