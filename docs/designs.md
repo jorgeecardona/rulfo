@@ -12,8 +12,8 @@ before its code. The models of built code are in [Model](model.md).
 
 ## network
 
-!!! warning "Not built"
-    There is no code for you to call.
+!!! note "Built"
+    `udp_hold` and `udp_watch` follow these rules: see the [guide](latest.md#over-udp).
 
 The model is `models/network.py`: the newest value of a key over a connection that loses, reorders
 and repeats messages, such as UDP.
@@ -72,10 +72,10 @@ that loses every message nothing arrives.
 ### What it does not prove
 
 - Real time (N7, N8): the times, and how much traffic they make. There is no congestion control.
-- The rule of N6 for a clock that went back, and the cap of 8 resends in N7.
+- The rule of N6 for a clock that went back, and the cap of 8 resends in N7. Tests of the code
+  check both, and the times of N7 and N8.
 - A network that changes bytes, and anyone who sends false messages.
-- Where the number of a start comes from (N6). The wall clock in microseconds when the `Store` is
-  made is the plan. `Peer` uses a clock that restarts at boot, which is wrong here.
+- Where the number of a start comes from (N6). `udp_hold` takes the wall clock in microseconds.
 - More than one key or watcher, and a value above one datagram.
 - How often the watcher repeats its answer, and how much traffic that is.
 

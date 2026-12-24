@@ -104,6 +104,41 @@ name has its own value, and no name may read the value of another one:
 [A value for one name](server.md#a-value-for-one-name) has the whole example, what is
 protected and what is not, and the limits.
 
+## Over UDP
+
+Use `udp_watch` when the other machine must get the value and there is no connection to keep
+open. The network can lose, repeat and reorder packets.
+
+The side with the value:
+
+```python
+--8<-- "examples/latest_udp.py:holder"
+```
+
+The side that needs it:
+
+```python
+--8<-- "examples/latest_udp.py:watcher"
+```
+
+`examples/latest_udp.py` prints:
+
+```text
+version 1: 1
+version 2: 3
+version 3: no value
+```
+
+- A value is at most 1152 bytes: pass `Store(max_value=1152)`.
+- The datagrams are not encrypted and not authenticated. Anyone who can send to the port can
+  read a value or send a false one. Use a network that you trust, such as a VPN.
+- The watcher sends one datagram each second. The holder can start later or restart.
+- `watch.live` is False when the holder said nothing for `Config.silence` (30 s).
+- One watch is one socket and one key. A holder keeps `Config.max_watched` (64) watches.
+- A watcher that the holder refused gets `CallError`.
+- The rules are in [network](designs.md#network), the bytes in
+  [Wire format](wire-format.md#datagrams). `LatestState` is the same without I/O.
+
 ## Reconnects
 
 A watch stays open when the connection ends. Nothing needs to be called again.

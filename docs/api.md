@@ -27,6 +27,14 @@ Every public name of `rulfo`, from the docstrings. Start with `Peer` for one rem
 
 ::: rulfo.Value
 
+::: rulfo.udp_hold
+
+::: rulfo.udp_watch
+
+::: rulfo.UdpHolder
+
+::: rulfo.UdpWatch
+
 ::: rulfo.Outcome
 
 ::: rulfo.Config
@@ -94,6 +102,8 @@ For [`latest`](latest.md), a watcher calls `watch`, and a holder passes a `Store
 ::: rulfo.PeerState
 
 ::: rulfo.WatchState
+
+::: rulfo.LatestState
 
 ::: rulfo.Ready
 

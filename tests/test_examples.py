@@ -179,6 +179,10 @@ def test_the_latest_example_prints_what_the_page_shows() -> None:
     assert _example("latest.py").output() == _shown("latest.md", "It prints")
 
 
+def test_the_latest_udp_example_prints_what_the_page_shows() -> None:
+    assert _example("latest_udp.py").output() == _shown("latest.md", "latest_udp.py` prints")
+
+
 def test_the_latest_status_example_prints_what_the_page_shows() -> None:
     assert _example("latest_status.py").output() == _shown("latest.md", "latest_status.py` prints")
 

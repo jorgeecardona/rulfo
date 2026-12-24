@@ -4,13 +4,13 @@ This page defines the bytes two rulfo peers exchange. Version 1. It covers the `
 operation and the PING of the link check (see [Operations](operations.md)). The frames of
 [`latest`](#latest), of [large bodies in chunks](#chunks) and of
 [bodies of unknown length](#bodies-of-unknown-length) have sections of their own. The
-[datagrams](#datagrams) of `latest` over UDP are read and written by the C core. No program sends
-them yet.
+[datagrams](#datagrams) of `latest` over UDP have a section of their own.
 
 ## Transport
 
 rulfo needs an ordered, reliable byte stream: a unix socket, TCP or a WebSocket. Bytes are lost
-only when the connection ends. rulfo does not encrypt.
+only when the connection ends. rulfo does not encrypt. [Datagrams](#datagrams) are the one
+exception to the stream: they are sent over UDP.
 
 ## Byte order
 
@@ -262,10 +262,9 @@ Protocol errors, added:
 
 ## Datagrams
 
-!!! warning "Codec only"
-    The C core reads and writes these bytes (`rf_dgram_decode`, `rf_dgram_encode`,
-    `rf_dgram_take`). No program can send them yet: the watch table, the timers and the sockets
-    are not built.
+The C core reads and writes these bytes (`rf_dgram_decode`, `rf_dgram_encode`,
+`rf_dgram_take`). `LatestState` keeps the watches and the times, `udp_hold` and `udp_watch` own
+the sockets: see the [guide](latest.md#over-udp).
 
 This section has the bytes of [`latest`](designs.md#network) over UDP. A datagram is not a stream:
 it can be lost, repeated and reordered, and nothing opens or closes a connection. Requests,

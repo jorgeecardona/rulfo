@@ -10,6 +10,10 @@ needs:
     sources:
       - {kind: assumption, date: 2026-12-15, locator: "docs/designs.md#network"}
       - {kind: assumption, date: 2026-12-15, locator: "docs/wire-format.md#datagrams"}
+    proofs:
+      - "test:tests/test_latest_udp.py::test_a_watcher_over_udp_gets_the_value_and_each_newer_one"
+      - "test:tests/test_latest_udp.py::test_a_value_arrives_over_udp_that_loses_datagrams"
+      - "test:tests/test_conformance.py::test_latest_state_replays_the_network_model"
 
   - id: RF-29
     text: >
