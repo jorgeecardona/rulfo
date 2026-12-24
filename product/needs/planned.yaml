@@ -50,3 +50,11 @@ needs:
       server that all of them depend on.
     sources:
       - {kind: assumption, date: 2026-11-29}
+      - kind: primary
+        who: jorge
+        date: 2026-12-24
+        quote: "like I have three laptops in the same network right now"
+      - kind: primary
+        who: jorge
+        date: 2026-12-24
+        quote: "we are the authors, I have no reasons, I didn't know how to do it"
