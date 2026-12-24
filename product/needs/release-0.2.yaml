@@ -30,4 +30,4 @@ releases:
     text: >
       Across machines. The newest value over UDP, private and authenticated, and calls that
       block for programs that do not use asyncio.
-    needs: [RF-28, RF-23, RF-21, RF-29]
+    needs: [RF-28, RF-27, RF-23, RF-21, RF-29]
