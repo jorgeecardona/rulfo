@@ -1,4 +1,4 @@
-"""``PeerState``: one remote party, without I/O and without a clock, on the C core."""
+"""``PeerState`` and ``LatestState``, without I/O and without a clock, on the C core."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from typing import Any
 
 from rulfo._body import Body, BodyChanged
 from rulfo._core import ffi, lib
-from rulfo._store import Store, Values
+from rulfo._store import Store, Values, key_size
 from rulfo._types import (
     BodyAcked,
     CallError,
@@ -38,6 +38,11 @@ _CData = Any  # what cffi returns has no type
 _TICK = 0.001  # seconds: the core counts in milliseconds
 _ID_SIZE = 16
 _NEVER = 2**64 - 1
+_MAX_VALUE = lib.RF_DGRAM_MAX_LENGTH  # the largest value of one datagram
+_REFRESH = 1000  # ms: how often a watcher sends its WATCH (rule N8)
+_RESEND_FIRST = 50  # ms: rule N7, then doubling
+_RESEND_MAX = 1000  # ms
+_RESENDS = 8
 _WINDOW = lib.RF_WINDOW  # the most bytes of a body that wait for the handler: room for a stream
 _STATUS: dict[int, str] = dict(ffi.typeof("rf_status").elements)
 _BAD_VALUES = {lib.RF_ERR_KEY, lib.RF_ERR_KEY_LENGTH, lib.RF_ERR_LENGTH}
@@ -1415,3 +1420,376 @@ class PeerState:
         if event.flags & lib.RF_BODY_LAST:
             incoming.last = True
         events.append(PieceReceived(request_id))
+
+
+Address = tuple[Any, ...]
+"""Where a datagram goes or comes from. ``LatestState`` only compares it and hands it back."""
+
+
+@dataclass(slots=True)
+class _Watcher:
+    """One watch that the other side has of a key of this side (the holder side)."""
+
+    key: str
+    address: Address
+    session: int  # the newest session of the watcher that was read (rule N4)
+    answered: tuple[int, int]  # the highest version that session answered with
+    heard: int  # when the newest datagram of the watch arrived
+    proved: bool = False  # a WATCH named the current start: the address reads our datagrams
+    resend_at: int | None = None
+    delay: int = 0
+    resends: int = 0
+
+
+@dataclass(slots=True)
+class _Watching:
+    """One watch of this side (the watcher side)."""
+
+    key: str
+    address: Address
+    session: int
+    next_at: int  # when the next WATCH is sent (rules N5 and N8)
+    have: tuple[int, int] = (0, 0)  # the version taken last: the holder's start, then the count
+    newest: int = 0  # the newest start read in any VALUE (rule N3)
+    value: Value | None = None
+    heard: int | None = None  # when the holder last said what the watcher has
+
+
+class LatestState:
+    """``latest`` over datagrams: the newest value of a key, without a connection.
+
+    It does no I/O and reads no clock. Every ``now`` is in milliseconds on one clock that never
+    goes back. ``epoch`` values are microseconds of the wall clock (rule N6).
+
+    Pass each received datagram to ``receive``, call ``poll`` at ``next_time``, and send what
+    ``datagrams_to_send`` returns after every call.
+
+    As a holder (with a ``store``) it keeps the watches of others and sends each new value until
+    the watcher answered with it. As a watcher it calls ``watch``, then reads ``ValueReceived``
+    events or ``watch_state``.
+
+    Args:
+        start: The number of the holder's start: higher after each restart, never 0.
+        config: ``max_watched`` watches are kept for others. After ``silence`` without a
+            datagram a watch of another is forgotten, and a watch of this side is not live.
+        store: The values this side holds. Its ``max_value`` is not above 1152 bytes.
+        on_due: Called when a value changed and ``poll`` has something to send. Must not raise.
+
+    Raises:
+        ValueError: ``start`` is 0, or ``store.max_value`` is above one datagram.
+    """
+
+    def __init__(
+        self,
+        start: int,
+        config: Config | None = None,
+        *,
+        store: Store | None = None,
+        on_due: Callable[[], None] | None = None,
+    ) -> None:
+        self.config = config or Config()
+        if not 0 < start < _NEVER:
+            msg = f"start is 1 to {_NEVER - 1}, not {start}"
+            raise ValueError(msg)
+        if store is not None and store.max_value > _MAX_VALUE:
+            msg = f"a store for datagrams has max_value of at most {_MAX_VALUE}"
+            raise ValueError(msg)
+        self._silence = round(self.config.silence * 1000)
+        if self._silence <= 0:
+            msg = "silence is at least 0.001 seconds"
+            raise ValueError(msg)
+        self._start = start
+        self._values = store
+        self._on_due = on_due
+        self._watchers: dict[bytes, _Watcher] = {}
+        self._watching: dict[bytes, _Watching] = {}
+        self._by_key: dict[str, dict[bytes, None]] = {}
+        self._due: dict[bytes, None] = {}
+        self._out: list[tuple[bytes, Address]] = []
+
+    @property
+    def start(self) -> int:
+        """The holder's start. It can rise when a watcher names a higher one (rule N6)."""
+        return self._start
+
+    def watch(
+        self, watch_id: bytes, key: str, address: Address, now: int, *, session: int
+    ) -> None:
+        """Starts a watch of ``key`` at ``address`` and queues its first WATCH.
+
+        Args:
+            watch_id: 16 random bytes that no other watch uses or used.
+            key: 1 to 1152 bytes of UTF-8.
+            address: Where the holder is.
+            now: Milliseconds.
+            session: Higher after each restart of this watcher, never 0 (rule N4).
+
+        Raises:
+            ValueError: A bad id, key or session.
+            CallError: The id is open, or ``Config.max_watches`` watches are open.
+        """
+        _id(watch_id)
+        if not 0 < key_size(key) <= _MAX_VALUE:
+            msg = f"a key in a datagram is at most {_MAX_VALUE} bytes"
+            raise ValueError(msg)
+        if not 0 < session < _NEVER:
+            msg = f"session is 1 to {_NEVER - 1}, not {session}"
+            raise ValueError(msg)
+        if watch_id in self._watching:
+            raise CallError(_STATUS[lib.RF_ERR_STATE])
+        if len(self._watching) >= self.config.max_watches:
+            raise CallError(_STATUS[lib.RF_ERR_FULL])
+        watching = self._watching[watch_id] = _Watching(key, address, session, now)
+        self._ask(watch_id, watching, now)
+
+    def unwatch(self, watch_id: bytes) -> None:
+        """Ends a watch of this side and queues one UNWATCH. Does nothing when not open.
+
+        A lost UNWATCH is not sent again: the holder forgets the watch after ``silence``.
+        """
+        watching = self._watching.pop(watch_id, None)
+        if watching is not None:
+            self._send(lib.RF_UNWATCH, watch_id, watching.session, watching.address)
+
+    def watch_state(self, watch_id: bytes) -> WatchState | None:
+        """The key, newest value and live mark of a watch of this side. None when not open."""
+        watching = self._watching.get(watch_id)
+        if watching is None:
+            return None
+        return WatchState(watching.key, watching.value, live=watching.heard is not None)
+
+    def datagrams_to_send(self) -> list[tuple[bytes, Address]]:
+        """The datagrams queued since the last call, each with its address."""
+        out, self._out = self._out, []
+        return out
+
+    def receive(self, data: bytes, address: Address, now: int) -> list[Event]:
+        """Reads one datagram. A datagram that breaks a rule is dropped without an error."""
+        datagram = ffi.new("rf_dgram *")
+        source = ffi.from_buffer("uint8_t[]", data)
+        if lib.rf_dgram_decode(source, len(data), datagram) != lib.RF_OK:
+            return []
+        watch_id = bytes(datagram.id.bytes)
+        if datagram.kind == lib.RF_VALUE:
+            return self._value(watch_id, datagram, now)
+        if datagram.kind == lib.RF_WATCH:
+            self._watched(watch_id, datagram, address, now)
+        else:
+            watcher = self._watchers.get(watch_id)
+            if watcher is not None and datagram.epoch >= watcher.session:
+                self._forget(watch_id)
+        return []
+
+    def poll(self, now: int) -> list[Event]:
+        """Does what time asks for: WATCH, VALUE and resends. Forgets silent watches."""
+        for watch_id, watching in self._watching.items():
+            if watching.heard is not None and now - watching.heard >= self._silence:
+                watching.heard = None
+            if now >= watching.next_at:
+                self._ask(watch_id, watching, now)
+        for watch_id, watcher in list(self._watchers.items()):
+            if now - watcher.heard >= self._silence:
+                self._forget(watch_id)
+            elif watch_id in self._due:
+                self._tell(watch_id, watcher, now)
+            elif watcher.resend_at is not None and now >= watcher.resend_at:
+                self._resend(watch_id, watcher, now)
+        return []
+
+    def next_time(self) -> int | None:
+        """When to call ``poll`` next. 0: now. None: nothing waits for time."""
+        if self._due:
+            return 0
+        times: list[int] = []
+        for watching in self._watching.values():
+            times.append(watching.next_at)
+            if watching.heard is not None:
+                times.append(watching.heard + self._silence)
+        for watcher in self._watchers.values():
+            times.append(watcher.heard + self._silence)
+            if watcher.resend_at is not None:
+                times.append(watcher.resend_at)
+        return min(times, default=None)
+
+    # The watcher side.
+
+    def _ask(self, watch_id: bytes, watching: _Watching, now: int) -> None:
+        """Queues a WATCH with the version that the watcher has (rules N1 and N5)."""
+        watching.next_at = now + _REFRESH
+        self._send(
+            lib.RF_WATCH,
+            watch_id,
+            watching.session,
+            watching.address,
+            have=watching.have,
+            key=watching.key.encode(),
+        )
+
+    def _value(self, watch_id: bytes, datagram: _CData, now: int) -> list[Event]:
+        watching = self._watching.get(watch_id)
+        if watching is None:
+            return []
+        have = ffi.new("rf_version *", watching.have)
+        take = lib.rf_dgram_take(have[0], watching.newest, datagram)
+        watching.newest = max(watching.newest, datagram.epoch)
+        if take == lib.RF_TAKE_REFUSED:
+            del self._watching[watch_id]
+            return [WatchEnded(watch_id)]
+        events: list[Event] = []
+        if take == lib.RF_TAKE_NEW:
+            body = None if datagram.flags & lib.RF_VALUE_NONE else _bytes(datagram.body)
+            watching.have = (datagram.epoch, datagram.count)
+            watching.value = Value(watching.key, body, datagram.count)
+            watching.heard = now
+            events.append(ValueReceived(watch_id, watching.value))
+        elif take == lib.RF_TAKE_CURRENT:
+            watching.heard = now
+        # Every VALUE is answered, also a dropped one: it tells a holder whose clock went back
+        # which start to pass (rule N6). Never a "current" one, which answers a WATCH itself.
+        if datagram.flags != lib.RF_VALUE_CURRENT:
+            self._ask(watch_id, watching, now)
+        return events
+
+    # The holder side.
+
+    def _watched(self, watch_id: bytes, datagram: _CData, address: Address, now: int) -> None:
+        if self._values is None:
+            return
+        have = (datagram.have.epoch, datagram.have.count)
+        if have[0] > self._start and have[0] < _NEVER - 1:  # rule N6: our clock went back
+            self._start = have[0] + 1
+            self._due.update(dict.fromkeys(self._watchers))
+            for other in self._watchers.values():
+                other.proved = False
+        key = _bytes(datagram.key).decode()
+        watcher = self._watchers.get(watch_id)
+        if watcher is None:
+            if len(self._watchers) >= self.config.max_watched:
+                self._send(
+                    lib.RF_VALUE,
+                    watch_id,
+                    self._start,
+                    address,
+                    flags=lib.RF_VALUE_REFUSED,
+                )
+                return
+            watcher = _Watcher(key, address, datagram.epoch, have, now)
+            self._keep(watch_id, watcher)
+        elif datagram.epoch < watcher.session or key != watcher.key:
+            return
+        elif datagram.epoch > watcher.session:  # rule N4
+            watcher.session, watcher.answered = datagram.epoch, have
+        else:
+            watcher.answered = max(watcher.answered, have)
+        if address != watcher.address:
+            watcher.address, watcher.proved = address, False
+        watcher.proved = watcher.proved or have[0] == self._start
+        watcher.heard = now
+        self._tell(watch_id, watcher, now)
+
+    def _keep(self, watch_id: bytes, watcher: _Watcher) -> None:
+        self._watchers[watch_id] = watcher
+        ids = self._by_key.get(watcher.key)
+        if ids is None:
+            ids = self._by_key[watcher.key] = {}
+            if self._values is not None:
+                self._values.subscribe(watcher.key, self._changed)
+        ids[watch_id] = None
+
+    def _forget(self, watch_id: bytes) -> None:
+        watcher = self._watchers.pop(watch_id, None)
+        if watcher is None:
+            return
+        self._due.pop(watch_id, None)
+        ids = self._by_key[watcher.key]
+        del ids[watch_id]
+        if not ids and self._values is not None:
+            del self._by_key[watcher.key]
+            self._values.unsubscribe(watcher.key, self._changed)
+
+    def _changed(self, key: str) -> None:
+        for watch_id in self._by_key.get(key, ()):
+            self._due[watch_id] = None
+        if self._on_due is not None:
+            self._on_due()
+
+    def _tell(self, watch_id: bytes, watcher: _Watcher, now: int) -> None:
+        """Sends the value of now, or "current" to a watcher that has it (rule N7)."""
+        self._due.pop(watch_id, None)
+        watcher.resends, watcher.delay = 0, _RESEND_FIRST
+        self._send_value(watch_id, watcher)
+        watcher.resend_at = now + watcher.delay if self._resends_to(watcher) else None
+
+    def _resend(self, watch_id: bytes, watcher: _Watcher, now: int) -> None:
+        """Rule N2: the newest version again, until the watcher answered with it."""
+        watcher.resend_at = None
+        if not self._resends_to(watcher):
+            return
+        self._send_value(watch_id, watcher)
+        watcher.resends += 1
+        if watcher.resends < _RESENDS:
+            watcher.delay = min(watcher.delay * 2, _RESEND_MAX)
+            watcher.resend_at = now + watcher.delay
+
+    def _resends_to(self, watcher: _Watcher) -> bool:
+        return watcher.proved and self._behind(watcher)
+
+    def _behind(self, watcher: _Watcher) -> bool:
+        assert self._values is not None  # noqa: S101 -- only a holder has watchers
+        return watcher.answered < (self._start, self._values.get(watcher.key).version)
+
+    def _send_value(self, watch_id: bytes, watcher: _Watcher) -> None:
+        assert self._values is not None  # noqa: S101 -- only a holder has watchers
+        value = self._values.get(watcher.key)
+        body = b""
+        if not self._behind(watcher):
+            flags = lib.RF_VALUE_CURRENT
+        elif value.body is None:
+            flags = lib.RF_VALUE_NONE
+        else:
+            flags, body = 0, value.body
+        self._send(
+            lib.RF_VALUE,
+            watch_id,
+            self._start,
+            watcher.address,
+            flags=flags,
+            count=value.version,
+            body=body,
+        )
+
+    def _send(  # noqa: PLR0913
+        self,
+        kind: int,
+        watch_id: bytes,
+        epoch: int,
+        address: Address,
+        *,
+        flags: int = 0,
+        count: int = 0,
+        have: tuple[int, int] = (0, 0),
+        key: bytes = b"",
+        body: bytes = b"",
+    ) -> None:
+        # The buffers live until the call returns: rf_dgram only points into them.
+        key_buffer = ffi.from_buffer("uint8_t[]", key)
+        body_buffer = ffi.from_buffer("uint8_t[]", body)
+        datagram = ffi.new(
+            "rf_dgram *",
+            {
+                "kind": kind,
+                "flags": flags,
+                "id": {"bytes": watch_id},
+                "epoch": epoch,
+                "count": count,
+                "have": have,
+                "key": {"ptr": key_buffer, "len": len(key)},
+                "body": {"ptr": body_buffer, "len": len(body)},
+            },
+        )
+        out = ffi.new("uint8_t[]", lib.RF_DGRAM_MAX_SIZE)
+        size = ffi.new("size_t *")
+        status = lib.rf_dgram_encode(datagram, out, lib.RF_DGRAM_MAX_SIZE, size)
+        if status != lib.RF_OK:
+            raise _fail(status)
+        self._out.append((bytes(ffi.buffer(out, size[0])), address))

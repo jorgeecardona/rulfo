@@ -4,7 +4,7 @@ from rulfo._body import Body, BodyChanged
 from rulfo._peer import Call, Handler, Peer, Request, Stream, Watch
 from rulfo._quorum import Known, Quorum, QuorumOutcome, request_quorum
 from rulfo._server import Server
-from rulfo._state import PeerState
+from rulfo._state import LatestState, PeerState
 from rulfo._store import NameStores, Store
 from rulfo._transport import StreamTransport, Transport
 from rulfo._types import (
@@ -44,7 +44,7 @@ from rulfo._types import (
     WatchState,
 )
 
-__version__ = "0.1.49"  # the single source of truth; pyproject reads it via [tool.hatch.version]
+__version__ = "0.1.50"  # the single source of truth; pyproject reads it via [tool.hatch.version]
 
 __all__ = [
     "Body",
@@ -64,6 +64,7 @@ __all__ = [
     "Failed",
     "Handler",
     "Known",
+    "LatestState",
     "NameStores",
     "NotCompleted",
     "Outcome",
