@@ -1,9 +1,10 @@
 ---
 title: "LatestState in Python: the newest value of a key over UDP"
-status: open
+status: done
 area: python
 owner: null
 filed: 2026-12-24
+fixed_in: c11779e0ae96c244c0af59d8c3379025ffda6731
 needs:
   - RF-28
 scope: L
