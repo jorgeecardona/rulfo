@@ -84,6 +84,7 @@ dev = [
     "websockets>=15",
     "litestar>=2.25",
     "uvicorn>=0.30",
+    "grice>=0.1.9",
 ]
 
 [tool.pytest.ini_options]

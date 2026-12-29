@@ -15,12 +15,15 @@ end. A Python package on a C core.
 ## Test
 
 - `make test` runs the suite.
-- `make check` runs lint, format-check, typecheck, the Python tests, the C tests (`core-test`)
+- `make check` runs lint, format-check, typecheck, prose, the Python tests, the C tests (`core-test`)
   and the Python layer with sanitizers (`binding-asan`).
 - `moon run :test-wheel` builds the wheel and installs it on CPython 3.12 to 3.15.
 - `sh scripts/test-python` runs the tests on CPython 3.12 to 3.15. CI runs it on Linux (x86_64 and
   aarch64) and on macOS. The sanitizer, core and fuzz tests run on Linux only.
 - Everything in `make check` must pass before you commit.
+- `make prose` checks docs, comments and docstrings with `grice`. Rewrite a flagged sentence and
+  keep every fact. Do not swap a word or a dash only to pass, and do not add findings to
+  `grice-baseline.txt`.
 
 ## Style
 
